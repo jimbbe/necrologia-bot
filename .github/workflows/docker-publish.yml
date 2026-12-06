@@ -5,17 +5,20 @@ on:
   push:
     branches:
       - main
+      - fix/whatsapp-reconnect-20261206
     paths:
       - Dockerfile
       - package.json
       - package-lock.json
       - tsconfig.json
       - src/**
+      - test/**
       - .github/workflows/docker-publish.yml
 
 env:
   IMAGE_NAME: jimbe01/necrologia-bot
-  IMAGE_TAG: 3.0.0
+  PUPPETEER_SKIP_DOWNLOAD: "true"
+  PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
 
 jobs:
   publish:
@@ -26,6 +29,24 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install and verify
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Image tag
+        id: image
+        run: |
+          VERSION=$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")
+          echo "tag=$VERSION-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -42,6 +63,7 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
-            ${{ env.IMAGE_NAME }}:latest
+          tags: ${{ env.IMAGE_NAME }}:${{ steps.image.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/jimbbe/necrologia-bot
+            org.opencontainers.image.revision=${{ github.sha }}

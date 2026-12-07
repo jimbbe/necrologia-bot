@@ -2,6 +2,7 @@ import { config } from "../config.js";
 import { ensureBrowser, login } from "./helpers.js";
 
 export async function cancelNecrologio(cognome: string, nome: string): Promise<{ success: boolean; message: string }> {
+  if (config.PREVIEW_ONLY || config.DRY_RUN) throw new Error("Cancellazione bloccata in modo prova.");
   console.log(`\n${"=".repeat(60)}`);
   console.log(`🗑️ CANCELLAZIONE: ${cognome} ${nome}`);
   console.log(`${"=".repeat(60)}`);
@@ -41,8 +42,8 @@ export async function cancelNecrologio(cognome: string, nome: string): Promise<{
   // Find the cancella link for this defunto
   const cancellaLink = await pg.evaluate(() => {
     const links = Array.from(document.querySelectorAll("a"));
-    const link = links.find((a) => a.href && a.href.includes("cancella.asp"));
-    return link ? link.href : null;
+    const matches = links.filter((a) => a.href && a.href.includes("cancella.asp"));
+    return matches.length === 1 ? matches[0].href : null;
   });
 
   if (!cancellaLink) {
@@ -73,5 +74,5 @@ export async function cancelNecrologio(cognome: string, nome: string): Promise<{
     return { success: true, message: `Necrologio di ${cognome} ${nome} cancellato correttamente` };
   }
 
-  return { success: true, message: `Operazione di cancellazione completata per ${cognome} ${nome}` };
+  return { success: false, message: "Esito della cancellazione non confermato: verifica sul sito prima di riprovare." };
 }

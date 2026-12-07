@@ -1,5 +1,6 @@
 import puppeteer, { Browser, Page } from "puppeteer";
 import { config } from "../config.js";
+import type { EditorField } from "./fields.js";
 
 let browser: Browser | null = null;
 let page: Page | null = null;
@@ -77,7 +78,7 @@ export async function login(pg: Page): Promise<void> {
 export async function fillTextarea(pg: Page, selector: string, value: string): Promise<boolean> {
   const el = await pg.$(selector);
   if (!el) {
-    console.warn(`⚠️ Textarea "${selector}" no encontrado, saltando...`);
+    if (value) throw new Error(`Campo richiesto assente: ${selector}`);
     return false;
   }
   await el.click();
@@ -87,16 +88,39 @@ export async function fillTextarea(pg: Page, selector: string, value: string): P
     ta.dispatchEvent(new Event("input", { bubbles: true }));
     ta.dispatchEvent(new Event("change", { bubbles: true }));
   }, value);
+  const actual = await el.evaluate(e => (e as HTMLTextAreaElement).value);
+  if (actual.replace(/\r\n/g, "\n") !== value.replace(/\r\n/g, "\n")) throw new Error(`Valore non verificato: ${selector}`);
   return true;
 }
 
 export async function fillInput(pg: Page, selector: string, value: string): Promise<boolean> {
   const el = await pg.$(selector);
   if (!el) {
-    console.warn(`⚠️ Input "${selector}" no encontrado, saltando...`);
+    if (value) throw new Error(`Campo richiesto assente: ${selector}`);
     return false;
   }
-  await el.click({ clickCount: 3 });
-  await el.type(value);
+  await el.evaluate((e, v) => {
+    const input = e as HTMLInputElement;
+    input.value = v;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, value);
+  const actual = await el.evaluate(e => (e as HTMLInputElement).value);
+  if (actual.replace(/\r\n/g, "\n") !== value.replace(/\r\n/g, "\n")) throw new Error(`Valore non verificato: ${selector}`);
   return true;
+}
+
+export async function verifyFields(pg: Page, fields: readonly EditorField[]): Promise<void> {
+  for (const field of fields) {
+    let found = false;
+    for (const selector of field.selectors) {
+      const el = await pg.$(selector);
+      if (!el) continue;
+      found = true;
+      const actual = await el.evaluate(e => (e as HTMLInputElement | HTMLTextAreaElement).value);
+      if (actual.replace(/\r\n/g, "\n") !== field.value.replace(/\r\n/g, "\n")) throw new Error(`Il modulo è cambiato: ${selector}`);
+      break;
+    }
+    if (!found && (field.required || field.value)) throw new Error(`Campo necessario assente: ${field.selectors[0]}`);
+  }
 }

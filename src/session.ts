@@ -1,5 +1,6 @@
 import { config } from "./config.js";
 import { bus } from "./events.js";
+import { visibleName } from "./draft.js";
 
 export type Tipologia =
   | "partecipazione"
@@ -59,13 +60,18 @@ export function deletePhoto(jid: string): void {
   photoBuffers.delete(jid);
 }
 
-type SessionState = "collecting" | "confirming";
+type SessionState = "collecting" | "confirming" | "submitting" | "uncertain";
 
-interface Session {
+export interface Session {
   state: SessionState;
   data: NecrologioData | null;
   screenshotBuffer: Buffer | null;
   createdAt: number;
+  originalMessages: string[];
+  originalData: NecrologioData | null;
+  revision: number;
+  previewRevision: number | null;
+  controller: AbortController;
 }
 
 const sessions = new Map<string, Session>();
@@ -87,11 +93,18 @@ export function getActiveSessionJids(): string[] {
 }
 
 export function startSession(jid: string): void {
+  sessions.get(jid)?.controller.abort();
+  clearSessionTimeout(jid);
   sessions.set(jid, {
     state: "collecting",
     data: null,
     screenshotBuffer: null,
     createdAt: Date.now(),
+    originalMessages: [],
+    originalData: null,
+    revision: 0,
+    previewRevision: null,
+    controller: new AbortController(),
   });
   bus.emit("session:start", jid);
 }
@@ -102,10 +115,23 @@ export function setConfirming(jid: string, data: NecrologioData, screenshot: Buf
   session.state = "confirming";
   session.data = data;
   session.screenshotBuffer = screenshot;
-  bus.emit("session:confirming", jid, data.tipologia, `${data.cognome_defunto} ${data.nome_defunto}`);
+  session.previewRevision = session.revision;
+  bus.emit("session:confirming", jid, data.tipologia, visibleName(data));
+}
+
+export function updateDraft(jid: string, data: NecrologioData): void {
+  const session = sessions.get(jid);
+  if (!session) return;
+  session.originalData ??= { ...data };
+  session.data = { ...data };
+  session.revision++;
+  session.previewRevision = null;
+  session.screenshotBuffer = null;
+  session.state = "collecting";
 }
 
 export function deleteSession(jid: string, reason = "cleanup"): void {
+  sessions.get(jid)?.controller.abort();
   clearSessionTimeout(jid);
   sessions.delete(jid);
   photoBuffers.delete(jid);
@@ -152,7 +178,7 @@ export function getAllSessionsSnapshot(): Array<{
     jid,
     state: s.state,
     tipologia: s.data?.tipologia,
-    defunto: s.data ? `${s.data.cognome_defunto} ${s.data.nome_defunto}` : undefined,
+    defunto: s.data ? visibleName(s.data) : undefined,
     createdAt: s.createdAt,
     hasPhoto: photoBuffers.has(jid),
   }));

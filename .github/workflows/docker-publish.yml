@@ -1,11 +1,13 @@
 name: Publish Docker image
 
 on:
+  pull_request:
   workflow_dispatch:
   push:
     branches:
       - main
       - fix/whatsapp-reconnect-20261206
+      - fix/text-draft-fidelity-20261207
     paths:
       - Dockerfile
       - package.json
@@ -21,7 +23,7 @@ env:
   PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
 
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -42,6 +44,16 @@ jobs:
           npm test
           npm run build
 
+  publish:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Image tag
         id: image
         run: |
@@ -58,6 +70,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -67,3 +80,8 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/jimbbe/necrologia-bot
             org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Record candidate digest
+        run: |
+          echo 'Image: ${{ env.IMAGE_NAME }}:${{ steps.image.outputs.tag }}' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Digest: ${{ steps.build.outputs.digest }}' >> "$GITHUB_STEP_SUMMARY"

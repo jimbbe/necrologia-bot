@@ -21,6 +21,8 @@ El panel admin no usa React/Vue/Next/Vite: es HTML/CSS/JavaScript estático serv
 | `#necro <texto>` | Inicia una nueva sesión |
 | `#conferma` | Publica el necrologio después de revisar la vista previa |
 | `#rifiuta` | Descarta la sesión y permite empezar de nuevo |
+| `#anteprima` | Reenvía o vuelve a preparar la vista previa del borrador conservado |
+| `#riprova` | Reintenta preparar el original cuando todavía no hay un borrador válido |
 | `#cancella` | Cancela la sesión actual |
 | `#elimina` | Elimina el último necrologio publicado dentro de las 24 horas |
 
@@ -138,15 +140,15 @@ Funciones:
 
 ## Solución de problemas
 
-**El QR no aparece:** en el panel admin, hacer clic en **Nuevo QR**.
+**El QR no aparece:** revisar el estado y reconectar conservando la sesión. **Nuevo QR** borra las credenciales; usarlo solo para una vinculación nueva explícita, después de diagnosticar y respaldar.
 
 **`XAI_API_KEY is required`:** verificar que la variable esté cargada en Hostinger Docker Manager.
 
-**Error de mount en Caddyfile:** el compose actual ya no monta `Caddyfile`. Si aparece ese error, Hostinger está usando un stack viejo: borrarlo y crearlo de cero.
+**Error de mount en Caddyfile:** inspeccionar el Compose efectivo y los montajes antes de modificar el servicio. La VPS puede tener un Caddy compartido; no reemplazar el Compose real ni recrear otros servicios usando este ejemplo.
 
 **El contenedor queda `unhealthy`:** el endpoint real de salud es `/api/health`. Si el healthcheck apunta a `/health` o falta `ADMIN_PASSWORD`, corregirlo antes de subir.
 
-**Sesión invalidada por WhatsApp:** el panel mostrará un nuevo QR. Si no aparece, usar **Nuevo QR**.
+**Sesión invalidada por WhatsApp:** revisar el motivo de desconexión y conservar auth para el diagnóstico. Volver a vincular únicamente cuando corresponda; no borrar auth ante errores transitorios.
 
 **Puppeteer no puede abrir el navegador:** verificar memoria disponible. Para producción, conviene usar una VPS con 2 GB de RAM.
 

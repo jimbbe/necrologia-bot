@@ -29,8 +29,8 @@ services:
       AMC_PASSWORD: ${AMC_PASSWORD}
       AMC_BASE_URL: ${AMC_BASE_URL:-https://www.amcannunci.it}
       SESSION_TIMEOUT_MS: ${SESSION_TIMEOUT_MS:-1800000}
-      DRY_RUN: ${DRY_RUN:-false}
-      PREVIEW_ONLY: ${PREVIEW_ONLY:-false}
+      DRY_RUN: ${DRY_RUN:-true}
+      PREVIEW_ONLY: ${PREVIEW_ONLY:-true}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       ADMIN_HOST: ${ADMIN_HOST:-0.0.0.0}
       ADMIN_PORT: ${ADMIN_PORT:-3000}

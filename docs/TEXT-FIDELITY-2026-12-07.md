@@ -62,7 +62,7 @@ No se hace push a main ni merge. El primer push publica solo los cuatro commits 
 
 ## Imagen y despliegue siguientes
 
-No existe todavía imagen ni digest de esta versión. Tras aprobar CI para el commit exacto, registrar el tag `jimbe01/necrologia-bot:3.0.2-COMMIT_COMPLETO` y el digest del workflow. Descargar por digest y comprobar la label de revisión antes de detener el bot.
+La imagen de esta versión fue publicada y verificada en CI para `cffd973002db93f75cb96029073f310398faab92`. Tag: `jimbe01/necrologia-bot:3.0.2-cffd973002db93f75cb96029073f310398faab92`. Digest del índice OCI: `sha256:51d6a49073eaab8096193593b0403b60be28072828c15ccf7689083766bc7e8a`. Se descarga por digest y se comprueba la label de revisión antes de detener el bot. Los cambios operativos posteriores no alteran el código de esta imagen.
 
 La última candidata documentada en la VPS es la de conexión, imagen de revisión `9611dcc`, digest `sha256:a1953d8d9262be6582efd42aef612439ca7354740824f4812136ade06734a4d7`, en PREVIEW_ONLY=true y DRY_RUN=true. No se volvió a consultar su estado vivo desde esta implementación.
 
@@ -81,4 +81,19 @@ Solo después de confirmar el nuevo digest desplegado y ambos flags efectivos:
 5. En una prueba con un párrafo de recuerdo antes del nombre, pedir moverlo inmediatamente después del nombre. Debe trasladarse literalmente antes del saludo que ya estuviera en el cierre.
 6. Esperar la vista previa nueva y enviar `#conferma`. Debe responder PREVIEW con el mismo nombre visible y ninguna publicación. No enviar datos reales.
 
-No ejecutar el script histórico de despliegue de la reparación para instalar 3.0.2: tiene un digest fijo de 3.0.1 y un baseline anterior distinto. El despliegue UX se prepara una vez conocida y verificada la nueva imagen.
+No ejecutar el script histórico de despliegue de la reparación para instalar 3.0.2: tiene un digest fijo de 3.0.1 y un baseline anterior distinto. Para esta etapa se preparó `scripts/deploy-text-preview.sh`, fijado al digest de la imagen UX verificada.
+
+## PR, CI e imagen publicados; despliegue UX preparado
+
+- El usuario publicó ambas ramas. PR #1 conserva la reparación con head documental `252ad98`; PR #2 está abierto en borrador, sin merge: https://github.com/jimbbe/necrologia-bot/pull/2 . Base del PR #2: rama de reparación en `252ad9866bffd3de5a6ae7d5e7acabf98ffb7594`; primer head UX: `cffd973002db93f75cb96029073f310398faab92`.
+- El usuario inspeccionó los flags dentro del contenedor y aportó `PREVIEW_ONLY=true` y `DRY_RUN=true`. Esto confirma los flags de esa inspección; no identifica por sí solo la imagen ni valida el nuevo flujo UX.
+- CI de push: https://github.com/jimbbe/necrologia-bot/actions/runs/47891517242 . Job verify `146882725334` y publish `146882953951`: aprobados. Instalación, 64 pruebas, build y publicación Docker completos. Node de pruebas: `20.20.2`; queda verificado el fallback de transpilación que no se ejecutó localmente con Node 24. npm vuelve a informar las 24 vulnerabilidades conocidas; no se actualizaron dependencias.
+- CI del PR: https://github.com/jimbbe/necrologia-bot/actions/runs/47891539001 . Verificación aprobada y publicación omitida, como corresponde al evento pull_request.
+- El digest anterior se confirmó tanto en la exportación de Buildx como en el resumen del job. La candidata sigue siendo la del commit cffd973 aunque el PR reciba documentación o scripts operativos posteriores.
+- `scripts/deploy-text-preview.sh` reemplaza la operación histórica para esta etapa. Exige la imagen de conexión anterior y su revisión, ambos flags activos, configuración efectiva sin deriva, servicio único app, mismo montaje/redes/entorno y ausencia de otros contenedores con acceso al directorio de datos, incluso mediante montajes de un directorio padre.
+- Conserva copias privadas de todos los archivos Compose usados realmente por el contenedor, incluidos overrides previos, y de .env si existe. Verifica el hash de configuración del contenedor y que la candidata solo cambie imagen y flags. No edita ni reemplaza el Compose original ni otros servicios.
+- Descarga la imagen por digest y verifica su label antes de detener. Conserva la imagen de conexión con un tag único `rollback-text-FECHA`; genera rollback privado que comprueba imagen anterior, estado running y ambos flags de prueba.
+- Detiene solo app, crea un tar consistente de data, comprueba su índice y SHA-256, y luego recrea solo app. Nunca arranca dos clientes con la misma autenticación ni borra/restaura auth. Un error después de detener activa recuperación de la candidata de conexión previa con datos actuales y ambos modos de prueba.
+- Evidencia por ejecución: `/docker/necrologia-bot/repair-backups/FECHA-text`. Puede contener credenciales y mensajes: no compartirla ni commitearla. La salida pública solo muestra identificadores de imagen, flags, health, versión/códigos de WhatsApp y ruta de recuperación; no muestra QR ni mensajes.
+- Validación local del script: cinco bloques Python parseados; fixture válido aceptado y ocho configuraciones inseguras rechazadas con `python scripts/check-text-deploy.py`. Se comprobó localmente el formato de `docker compose config --hash app`, sin daemon ni red. Git Bash local no pudo iniciar por el sandbox de Windows: no se declara validación Bash local. La transferencia remota exige `bash -n` antes de ejecutar el script.
+- Todavía no se ejecutó este despliegue UX. Tras recibir la salida real, registrar directorio, IDs, resultado de flags/health, recuperación y prueba funcional; no inferir éxito de WhatsApp a partir del HTTP 200.

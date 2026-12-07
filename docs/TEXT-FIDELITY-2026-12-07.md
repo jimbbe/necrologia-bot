@@ -97,3 +97,19 @@ No ejecutar el script histórico de despliegue de la reparación para instalar 3
 - Evidencia por ejecución: `/docker/necrologia-bot/repair-backups/FECHA-text`. Puede contener credenciales y mensajes: no compartirla ni commitearla. La salida pública solo muestra identificadores de imagen, flags, health, versión/códigos de WhatsApp y ruta de recuperación; no muestra QR ni mensajes.
 - Validación local del script: cinco bloques Python parseados; fixture válido aceptado y ocho configuraciones inseguras rechazadas con `python scripts/check-text-deploy.py`. Se comprobó localmente el formato de `docker compose config --hash app`, sin daemon ni red. Git Bash local no pudo iniciar por el sandbox de Windows: no se declara validación Bash local. La transferencia remota exige `bash -n` antes de ejecutar el script.
 - Todavía no se ejecutó este despliegue UX. Tras recibir la salida real, registrar directorio, IDs, resultado de flags/health, recuperación y prueba funcional; no inferir éxito de WhatsApp a partir del HTTP 200.
+
+## Despliegue UX ejecutado y conexión recuperada
+
+La salida de PowerShell aportada por el usuario confirma la ejecución de `scripts/deploy-text-preview.sh` del commit operativo `ede6be6c0ceba7bb13991ee2d09b1437e9329be2`. El usuario publicó ese commit y actualizó el PR #2 antes de ejecutarlo. No se mergeó ningún PR.
+
+- Respaldo y evidencias privados: `/docker/necrologia-bot/repair-backups/20261207T184526Z-text` (inicio 7 de diciembre, 15:45:26 de Argentina). No compartir los archivos privados.
+- Aprobaron las comprobaciones de imagen previa, Compose efectivo y su hash, ambos modos de prueba, montaje, redes, entorno y acceso exclusivo a los datos. La sintaxis Bash también aprobó en la VPS antes de ejecutar el script.
+- Descarga por digest verificada: `sha256:51d6a49073eaab8096193593b0403b60be28072828c15ccf7689083766bc7e8a`. Revisión de aplicación: `cffd973002db93f75cb96029073f310398faab92`.
+- Se detuvo únicamente app. El respaldo consistente `data.tar.gz` aprobó comprobación del índice y SHA-256; la salida de sha256sum devolvió OK antes del arranque de la candidata.
+- La imagen anterior de conexión fue conservada con el tag `jimbe01/necrologia-bot:rollback-text-20261207T184526Z`. Los IDs completos y las configuraciones están en los JSON privados del respaldo; no se inventan IDs que no fueron incluidos en la salida compartida.
+- El arranque de la candidata aprobó comprobación de imagen y flags efectivos: PREVIEW_ONLY=true y DRY_RUN=true. Los archivos Compose originales no se editaron; la operación usa copias privadas de la configuración y un override de imagen y modos de prueba.
+- Health observado con uptime 19 segundos: status=ok, waStatus=open. Versión de WhatsApp: `2.3000.1057620564`. No se observaron códigos de desconexión en esa ventana. Esto confirma conexión en el arranque; queda pendiente la aceptación del contenido por el usuario.
+- No se borró ni restauró auth y no hubo publicación real durante esta operación. Se mantiene el modelo de IA configurado previamente.
+- Recuperación de la candidata de conexión anterior, conservando los datos actuales y ambos modos de prueba: `bash /docker/necrologia-bot/repair-backups/20261207T184526Z-text/rollback.sh`. No restaura auth ni utiliza el rollback histórico de 3.0.0.
+- El conector verificó el PR #2 en ede6be6, abierto en borrador y sin merge. CI de ese head operativo: https://github.com/jimbbe/necrologia-bot/actions/runs/47894378695 , aprobado. La imagen sigue siendo la de cffd973; el código de aplicación no cambió en ede6be6.
+- Pendiente: prueba del usuario por texto, conservación literal de nombre/párrafos, eliminación solo del apellido visible, consulta sin edición y traslado exacto de un párrafo. La activación de publicaciones reales y cualquier cambio de modelo quedan para una etapa posterior.

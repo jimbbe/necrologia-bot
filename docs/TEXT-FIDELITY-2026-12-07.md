@@ -113,3 +113,9 @@ La salida de PowerShell aportada por el usuario confirma la ejecución de `scrip
 - Recuperación de la candidata de conexión anterior, conservando los datos actuales y ambos modos de prueba: `bash /docker/necrologia-bot/repair-backups/20261207T184526Z-text/rollback.sh`. No restaura auth ni utiliza el rollback histórico de 3.0.0.
 - El conector verificó el PR #2 en ede6be6, abierto en borrador y sin merge. CI de ese head operativo: https://github.com/jimbbe/necrologia-bot/actions/runs/47894378695 , aprobado. La imagen sigue siendo la de cffd973; el código de aplicación no cambió en ede6be6.
 - Pendiente: prueba del usuario por texto, conservación literal de nombre/párrafos, eliminación solo del apellido visible, consulta sin edición y traslado exacto de un párrafo. La activación de publicaciones reales y cualquier cambio de modelo quedan para una etapa posterior.
+
+## Aceptación de texto fallida — 8 de diciembre de 2026
+
+Las capturas posteriores muestran localidad Nulvi duplicada desde la primera vista previa y tres instrucciones de eliminación sin el resultado esperado. El extracto Docker aportado confirma la misma imagen candidata y respuestas del modelo grok-4.3. Las 64 pruebas existentes pasan, pero no cubrían esta secuencia. La aceptación funcional queda fallida; conservar los modos de prueba y no activar publicaciones reales con esta candidata.
+
+Diagnóstico, reproducciones, límites de los logs y plan de corrección en [DIAGNOSIS-TEXT-2026-12-08.md](DIAGNOSIS-TEXT-2026-12-08.md). Esta revisión no modifica el código de aplicación, el modelo ni el despliegue.

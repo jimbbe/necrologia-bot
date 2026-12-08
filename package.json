@@ -1,12 +1,13 @@
 {
   "name": "whatsapp-grok-bridge",
-  "version": "3.0.4",
+  "version": "3.0.5",
   "type": "module",
   "main": "dist/index.js",
   "engines": {
     "node": ">=18.0.0"
   },
   "scripts": {
+    "postinstall": "node patches/apply-baileys-retry.mjs",
     "dev": "tsx watch src/index.ts",
     "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/admin',{recursive:true});fs.rmSync('dist/admin/public',{recursive:true,force:true});fs.cpSync('src/admin/public','dist/admin/public',{recursive:true})\"",
     "start": "node dist/index.js",
@@ -23,7 +24,7 @@
   "license": "ISC",
   "description": "Bot WhatsApp ↔ Grok (xAI)",
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.21",
+    "@whiskeysockets/baileys": "6.7.21",
     "dotenv": "^16.6.1",
     "express": "^5.2.1",
     "express-rate-limit": "^8.2.1",

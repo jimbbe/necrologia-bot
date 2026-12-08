@@ -42,6 +42,23 @@ export function parseFlowLine(line) {
   return safe;
 }
 
+export function parseRetryLine(line) {
+  let raw;
+  try { raw = JSON.parse(line.replace(/^\d{4}-\d\d-\d\dT\S+\s+/, '')); } catch { return null; }
+  if (!raw || raw.event !== 'wa.retry' || raw.schema !== 1 || !uuid.test(raw.transportRunId || '') || !uuid.test(raw.recoveryId || '')
+    || !['queued', 'started', 'attempt', 'end'].includes(raw.stage)) return null;
+  const safe = { event: 'wa.retry', transportRunId: raw.transportRunId, recoveryId: raw.recoveryId, stage: raw.stage };
+  if (typeof raw.at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(raw.at)) safe.at = raw.at;
+  for (const key of ['queuedCount', 'completedCount', 'failureCount', 'queueMs', 'durationMs', 'attempt', 'maxAttempts', 'serverCode', 'statusCode']) {
+    if (typeof raw[key] === 'number' && Number.isFinite(raw[key]) && raw[key] >= 0) safe[key] = raw[key];
+  }
+  if (['failed', 'limit', 'request_completed', 'skipped_closed', 'skipped_unavailable'].includes(raw.outcome)) safe.outcome = raw.outcome;
+  if (['Error', 'TypeError', 'RangeError', 'SyntaxError', 'Other'].includes(raw.errorType)) safe.errorType = raw.errorType;
+  if (['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND'].includes(raw.networkCode)) safe.networkCode = raw.networkCode;
+  if (typeof raw.limited === 'boolean') safe.limited = raw.limited;
+  return safe;
+}
+
 const bump = (map, key) => { map[key] = (map[key] || 0) + 1; };
 const percentile = (values, fraction) => values.length ? [...values].sort((a, b) => a - b)[Math.ceil(values.length * fraction) - 1] : null;
 export function summarizeFlow(events) {
@@ -78,13 +95,26 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error('Usage: node scripts/summarize-flow.mjs [--events | --trace UUID] < docker-logs');
     process.exitCode = 1;
   } else {
-    const events = [];
+    const events = [], transportEvents = [];
     let truncated = false;
     for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      const retry = !target && parseRetryLine(line);
+      if (retry) {
+        if (transportEvents.length < 100000) transportEvents.push(retry); else truncated = true;
+        continue;
+      }
       const event = parseFlowLine(line);
       if (!event || (target && event.traceId !== target)) continue;
       if (events.length < 100000) events.push(event); else truncated = true;
     }
-    console.log(JSON.stringify(target || eventsMode ? { ...(target ? { traceId: target } : {}), truncated, events } : { truncated, ...summarizeFlow(events) }, null, 2));
+    console.log(JSON.stringify(target || eventsMode ? { ...(target ? { traceId: target } : {}), truncated, events,
+      ...(!target ? { transportEvents } : {}) } : { truncated, ...summarizeFlow(events),
+      transport: { queued: transportEvents.filter(e => e.stage === 'queued').length,
+        completed: transportEvents.filter(e => e.stage === 'end' && e.outcome === 'request_completed').length,
+        failed: transportEvents.filter(e => e.outcome === 'failed').length,
+        limited: transportEvents.filter(e => e.outcome === 'limit').length,
+        serverCodes: transportEvents.filter(e => e.outcome === 'failed').reduce((codes, event) => {
+          bump(codes, String(event.serverCode ?? event.networkCode ?? 'unknown')); return codes;
+        }, {}) } }, null, 2));
   }
 }

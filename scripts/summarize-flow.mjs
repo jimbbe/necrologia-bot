@@ -71,9 +71,10 @@ export function summarizeFlow(events) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const eventsMode = process.argv[2] === '--events' && process.argv.length === 3;
   const target = process.argv[2] === '--trace' ? process.argv[3] : undefined;
-  if ((process.argv.length > 2 && !target) || (target && !uuid.test(target))) {
-    console.error('Usage: node scripts/summarize-flow.mjs [--trace UUID] < docker-logs');
+  if ((process.argv.length > 2 && !target && !eventsMode) || (target && !uuid.test(target))) {
+    console.error('Usage: node scripts/summarize-flow.mjs [--events | --trace UUID] < docker-logs');
     process.exitCode = 1;
   } else {
     const events = [];
@@ -83,6 +84,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (!event || (target && event.traceId !== target)) continue;
       if (events.length < 100000) events.push(event); else truncated = true;
     }
-    console.log(JSON.stringify(target ? { traceId: target, truncated, events } : { truncated, ...summarizeFlow(events) }, null, 2));
+    console.log(JSON.stringify(target || eventsMode ? { ...(target ? { traceId: target } : {}), truncated, events } : { truncated, ...summarizeFlow(events) }, null, 2));
   }
 }

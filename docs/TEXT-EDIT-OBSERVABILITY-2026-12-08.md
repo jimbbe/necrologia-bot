@@ -114,3 +114,9 @@ La salida de PowerShell aportada por el usuario confirma que publicó bdaca8a en
 - Recuperación: `bash /docker/necrologia-bot/repair-backups/20261208T174931Z-edit/rollback.sh`. Recupera cffd973 conservando datos actuales y ambos modos de prueba, sin restaurar/borrar auth. Tag anterior preparado por el script: `jimbe01/necrologia-bot:rollback-edit-20261208T174931Z`. Los IDs y las configuraciones completos permanecen en los archivos privados; no fueron incluidos en la salida compartida.
 - Pendiente: aceptación del usuario por texto con el modelo real y extracto filtrado de las nuevas trazas. No se declara solucionada la fricción solo por HTTP 200 o waStatus=open.
 - El conector confirma el PR #2 abierto en borrador, sin merge, head bdaca8a. CI de ese head operativo aprobada: https://github.com/jimbbe/necrologia-bot/actions/runs/48122877664 . La imagen ejecutada sigue siendo 6e85c27; bdaca8a no cambia src ni dependencias.
+
+## Primer ensayo favorable y nuevo fallo de creación
+
+El usuario informa que la primera prueba funcionó. El extracto real confirma sustitución y eliminación aplicadas hasta revisión 3, vistas entregadas y confirmación bloqueada por test_mode. Después, dos sesiones nuevas con otra estructura de encabezado terminan sin bozza: tres turnos seguidos producen source_missing en el primer intento y ask aceptado en el segundo, siempre con revisión 0 y HTTP 200. La respuesta conversacional de rechazo también se añade a las fuentes del anuncio.
+
+La aceptación general sigue pendiente. Análisis de las trazas, reproducción ficticia y plan en [DIAGNOSIS-CREATION-2026-12-08.md](DIAGNOSIS-CREATION-2026-12-08.md). El diagnóstico no modifica src, imagen ni modos de prueba. summarize-flow.mjs admite ahora --events para extraer cronologías filtradas sin mensajes; solo cambió la herramienta local de lectura.

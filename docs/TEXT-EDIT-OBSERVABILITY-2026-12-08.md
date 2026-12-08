@@ -152,3 +152,15 @@ El usuario publicó `ec2808a728659ccbc9d3fc43034a670d93b00917` y actualizó el P
 - Se comprobaron cinco bloques Python y el preflight con un caso válido y ocho casos inseguros rechazados. Bash local sigue bloqueado; el comando remoto debe ejecutar bash -n antes de ejecutar. No se desplegó aún esta candidata al redactar este registro.
 
 Aceptación prevista: (1) texto completo ficticio con nombre y localidad en la instrucción, nombre con punto y topónimo dentro de la organización; (2) datos parciales aportados conversando, con preguntas específicas por lo que falta; (3) consejo de redacción, aceptación de la propuesta y modificación de un solo campo; (4) quitar apellido visible o mover un párrafo sin perder otros; (5) pregunta/negativa sin modificación; (6) confirmar en PREVIEW y abrir una segunda sesión independiente. No usar datos reales ni habilitar publicaciones durante el ensayo. Comparar contenido, no solo status=ok o ausencia de errores técnicos.
+
+## Despliegue conversacional 3.0.4 ejecutado
+
+La salida de PowerShell aportada por el usuario confirma push operativo a d2ba5f2, actualización del PR y ejecución del script fijado a ec2808a. El agente no tuvo acceso SSH directo.
+
+- Respaldo privado: `/docker/necrologia-bot/repair-backups/20261208T183817Z-edit` (inicio 15:38:17 de Argentina). Comprobaciones previas de imagen/configuración/modos/montajes/redes/exclusividad aprobadas. Bash pudo pasar bash -n y ejecutarse en la VPS.
+- Digest descargado y runtime de aplicación verificado: `sha256:7d309c1db62d81d896c2c1953733e15abff0b663bd8a412aad9e41301d10b907`, revisión `ec2808a728659ccbc9d3fc43034a670d93b00917`.
+- Se detuvo solo app para respaldar datos; índice del tar verificado y data.tar.gz.sha256 devolvió OK antes de iniciar la candidata. No se borró/restauró auth y no se modificaron Compose original ni Caddy.
+- Runtime: PREVIEW_ONLY=true y DRY_RUN=true. Health con uptime 19 segundos: status=ok y waStatus=open. WA `2.3000.1057620564`; ningún código de desconexión observado en esa ventana. No acredita aún comprensión del modelo ni publicación real.
+- Recuperación de 3.0.3 conservando datos actuales y ambos flags: `bash /docker/necrologia-bot/repair-backups/20261208T183817Z-edit/rollback.sh`. Tag anterior preparado por el script: `jimbe01/necrologia-bot:rollback-edit-20261208T183817Z`. IDs y archivos completos quedan privados; no se solicitaron ni compartieron credenciales.
+- El conector confirmó PR #2 abierto en borrador, sin merge, head operativo d2ba5f2. CI de ese head también aprobada: https://github.com/jimbbe/necrologia-bot/actions/runs/48132584291 . El código de aplicación sigue ec2808a.
+- Pendiente: ensayo conversacional real de los escenarios anteriores, revisión de contenido y trazas de mode/hasDraft/acción/revisiones. No habilitar publicaciones reales por el solo resultado de health.

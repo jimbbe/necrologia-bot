@@ -69,3 +69,93 @@ test('runtime validation rejects wrong enums, types, dates and missing participa
   ]) assert.throws(() => api.validateDraft({ ...sample(), ...change }));
   assert.doesNotThrow(() => api.validateDraft({ ...sample(), data_morte: '29/02/2024' }));
 });
+
+test('one source occurrence cannot be reused for locality and closing', () => {
+  const bad = { ...sample(), testo_chiusura: sample().testo_chiusura + '\nNulvi' };
+  assert.throws(() => api.validateSourceFidelity(bad, [original()]), error => error.reason === 'source_overlap');
+  const repaired = api.prepareInitialDraft(bad, [original()]);
+  assert.equal(repaired.testo_chiusura, sample().testo_chiusura);
+  assert.equal(repaired.localita, 'Nulvi');
+  assert.equal(bad.testo_chiusura.endsWith('\nNulvi'), true);
+});
+
+test('intentional repeated locality and locality inside a sentence are retained', () => {
+  for (const closing of [sample().testo_chiusura + '\nNulvi', 'Il gruppo di Nulvi ricorda Prova.']) {
+    const data = { ...sample(), testo_chiusura: closing };
+    assert.equal(api.prepareInitialDraft(data, [original(data)]).testo_chiusura, closing);
+  }
+  const data = { ...sample(), testo_chiusura: sample().testo_chiusura + '\nNulvi' };
+  assert.equal(api.prepareInitialDraft(data, [original(data).replace(/Nulvi$/, 'località: Nulvi')]).testo_chiusura, data.testo_chiusura);
+});
+
+test('display identity supplied only in the header remains usable without copying the instruction into prose', () => {
+  const data = { ...sample(), nome_visualizzato: 'Prova Collaudo' };
+  const source = original(data).replace('\nProva Collaudo\n', '\n');
+  assert.equal(api.prepareInitialDraft(data, [source]).nome_visualizzato, 'Prova Collaudo');
+});
+
+test('overlap protection also covers arbitrary visible fields and repeated whole paragraphs', () => {
+  for (const changed of [
+    { ...sample(), versetto: 'Il gruppo' },
+    { ...sample(), testo_centrale: sample().testo_chiusura },
+  ]) assert.throws(() => api.prepareInitialDraft(changed, [original()]));
+});
+
+for (const request of ['Togli nulvi sotto lieve', "Dopo la parola lieve. C'è scritto Nulvi, eliminalo", 'Togli il doppio Nulvi']) {
+  test(`delete resolves the screenshot instruction without rewriting: ${request}`, () => {
+    const bad = { ...sample(), testo_chiusura: sample().testo_chiusura + '\nNulvi' };
+    assert.equal(api.isEditRequest(request), true);
+    const result = api.applyEdits(bad, [{ op: 'delete', field: 'testo_chiusura', text: 'nulvi', before_context: 'LIEVE.' }], request);
+    assert.deepEqual({ ...result }, sample());
+  });
+}
+
+test('deletion requires unique context, preserves other occurrences and understands case', () => {
+  const current = { ...sample(), testo_chiusura: 'A Nulvi\nCiao, lieve.\nNulvi' };
+  assert.throws(() => api.applyEdits(current, [{ op: 'delete', field: 'testo_chiusura', text: 'nulvi' }], 'Togli Nulvi'), error => error.reason === 'ambiguous');
+  const changed = api.applyEdits(current, [{ op: 'delete', field: 'testo_chiusura', text: 'NULVI', before_context: 'lieve.' }], 'Dopo lieve, eliminalo');
+  assert.equal(changed.testo_chiusura, 'A Nulvi\nCiao, lieve.');
+  assert.equal(changed.localita, 'Nulvi');
+  assert.throws(() => api.applyEdits(current, [{ op: 'delete', field: 'testo_chiusura', text: 'Nulvi', before_context: 'inesistente' }], 'Togli Nulvi'), error => error.reason === 'target_missing');
+});
+
+test('deletion preserves surrounding text, line breaks and CRLF', () => {
+  for (const [text, target, expected] of [
+    ['Nulvi\r\nCiao.', 'Nulvi', 'Ciao.'],
+    ['Ciao.\r\nNulvi', 'Nulvi', 'Ciao.'],
+    ['A\nNulvi\nB', 'Nulvi', 'A\nB'],
+    ['Ciao Nulvi, ciao.', 'Nulvi', 'Ciao , ciao.'],
+  ]) {
+    const value = api.applyEdits({ ...sample(), testo_chiusura: text }, [{ op: 'delete', field: 'testo_chiusura', text: target }], 'Togli Nulvi');
+    assert.equal(value.testo_chiusura, expected);
+  }
+});
+
+test('no-op, mandatory locality removal, queries and full set rewrites fail atomically', () => {
+  const data = sample();
+  for (const [ops, request, reason] of [
+    [[{ op: 'replace', field: 'localita', before: 'Nulvi', after: 'Nulvi' }], 'Togli il doppio Nulvi', 'unchanged'],
+    [[{ op: 'delete', field: 'localita', text: 'Nulvi' }], 'Togli Nulvi', 'required_field'],
+    [[{ op: 'delete', field: 'testo_chiusura', text: 'Ciao' }], 'Dove è il testo?', 'edit_not_authorized'],
+    [[{ op: 'delete', field: 'testo_chiusura', text: 'Ciao' }], 'Non togliere Ciao', 'edit_not_authorized'],
+    [[{ op: 'set', field: 'testo_chiusura', before: data.testo_chiusura, value: 'Ciao Prova, che la terra ti sia lieve.' }], 'Togli ricordandone', 'new_text_missing'],
+  ]) assert.throws(() => api.applyEdits(data, ops, request), error => error.reason === reason);
+  assert.deepEqual(data, sample());
+});
+
+test('already satisfied checks do not confuse another surname occurrence with display name', () => {
+  const data = sample();
+  assert.equal(api.requestAlreadySatisfied(data, 'Togli Collaudo'), true);
+  assert.equal(api.requestAlreadySatisfied(data, 'Togli Collaudo dal finale'), false);
+  assert.equal(api.requestAlreadySatisfied(data, 'Togli il doppio Nulvi'), true);
+  assert.equal(api.requestAlreadySatisfied({ ...data, testo_chiusura: data.testo_chiusura + '\nNulvi' }, 'Togli il doppio Nulvi'), false);
+});
+
+test('duplicate removal must achieve its postcondition and cannot change another field or leave partial locality text', () => {
+  const data = { ...sample(), testo_chiusura: sample().testo_chiusura + '\nNulvi' };
+  for (const op of [
+    { op: 'delete', field: 'testo_chiusura', text: 'N', before_context: 'lieve.' },
+    { op: 'set', field: 'nome_visualizzato', before: 'PROVA', value: 'Nulvi' },
+  ]) assert.throws(() => api.applyEdits(data, [op], 'Togli il doppio Nulvi'), error => error.reason === 'intent_unresolved');
+  assert.equal(data.testo_chiusura.endsWith('\nNulvi'), true);
+});

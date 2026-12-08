@@ -2,11 +2,24 @@ import OpenAI from "openai";
 import { config } from "../config.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import type { NecrologioData } from "../session.js";
-import { validateDraft, validateSourceFidelity, type DraftEdit } from "../draft.js";
+import { validateDraft, prepareInitialDraft, applyEdits, isEditRequest, requestAlreadySatisfied, type DraftEdit } from "../draft.js";
 import { getSystemPrompt } from "./prompt.js";
+import { FlowError } from "../errors.js";
+import { trace } from "../telemetry.js";
 
 // Only the SDK retries transient transport failures (at most two HTTP attempts).
-const client = new OpenAI({ apiKey: config.XAI_API_KEY, baseURL: "https://api.x.ai/v1", timeout: 45000, maxRetries: 1 });
+const client = new OpenAI({ apiKey: config.XAI_API_KEY, baseURL: "https://api.x.ai/v1", timeout: 45000, maxRetries: 1,
+  fetch: async (input, init) => {
+    const started = Date.now();
+    try {
+      const response = await fetch(input, init);
+      trace("ai.http", { durationMs: Date.now() - started, statusCode: response.status, outcome: response.ok ? "ok" : "failed" });
+      return response;
+    } catch {
+      trace("ai.http", { durationMs: Date.now() - started, outcome: "failed", reason: init?.signal?.aborted ? "aborted" : "api_error" });
+      throw new FlowError(init?.signal?.aborted ? "aborted" : "api_error", "Trasporto IA non disponibile.");
+    }
+  } });
 const history = new Map<string, ChatCompletionMessageParam[]>();
 export type AiResponse = { action: "ask"; text: string } | { action: "draft"; data: NecrologioData }
   | { action: "edit"; operations: DraftEdit[] } | { action: "show" };
@@ -39,20 +52,46 @@ export async function chat(jid: string, message: string, context: ChatContext): 
   for (let attempt = 0; attempt < 2; attempt++) {
     context.signal.throwIfAborted();
     const started = Date.now();
-    const response = await client.chat.completions.create({ model: config.AI_MODEL, messages }, { signal: context.signal });
+    trace("ai.request", { attempt: attempt + 1, model: config.AI_MODEL, sourceCount: context.sources.length,
+      sourceChars: context.sources.reduce((count, source) => count + source.length, 0) });
+    let response;
+    try {
+      response = await client.chat.completions.create({ model: config.AI_MODEL, messages }, { signal: context.signal });
+    } catch (error) {
+      const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : undefined;
+      const reason = context.signal.aborted ? "aborted" : "api_error";
+      trace("ai.error", { attempt: attempt + 1, durationMs: Date.now() - started, statusCode: status, reason, outcome: "failed" });
+      throw new FlowError(reason, "Il servizio IA non è disponibile. La bozza è conservata.");
+    }
+    trace("ai.response", { attempt: attempt + 1, durationMs: Date.now() - started, model: response.model,
+      inputTokens: response.usage?.prompt_tokens, outputTokens: response.usage?.completion_tokens,
+      totalTokens: response.usage?.total_tokens, cachedTokens: response.usage?.prompt_tokens_details?.cached_tokens,
+      reasoningTokens: response.usage?.completion_tokens_details?.reasoning_tokens });
     context.signal.throwIfAborted();
-    console.log(JSON.stringify({ event: "ai:usage", model: response.model, responseId: response.id,
-      latencyMs: Date.now() - started, validationAttempt: attempt + 1, usage: response.usage }));
     const reply = response.choices[0]?.message?.content || "";
+    const validationStarted = Date.now();
     try {
       const result = parseAiResponse(reply);
-      if (result.action === "draft" && !context.draft) validateSourceFidelity(result.data, context.sources);
+      if (result.action === "draft") {
+        if (context.draft) throw new FlowError("full_redraft", "Usa operazioni puntuali, non una nuova bozza.");
+        result.data = prepareInitialDraft(result.data, context.sources);
+      }
+      if (result.action === "edit") {
+        if (!context.draft) throw new FlowError("invalid_operation", "Manca la bozza da modificare.");
+        applyEdits(context.draft, result.operations, message, "proposal");
+      }
+      if (result.action === "show" && context.draft && isEditRequest(message) && !requestAlreadySatisfied(context.draft, message)) {
+        throw new FlowError("intent_unresolved", "È stata richiesta una modifica: usa edit oppure ask, non show.");
+      }
+      trace("ai.validation", { attempt: attempt + 1, action: result.action, outcome: "ok", durationMs: Date.now() - validationStarted });
       history.set(jid, [...turns, { role: "assistant" as const, content: reply }].slice(-Math.max(2, config.MAX_HISTORY)));
       return result;
     } catch (error) {
-      if (attempt) throw new Error("Non ho potuto interpretare i dati. La bozza precedente è conservata.");
+      const reason = error instanceof FlowError ? error.reason : "invalid_response";
+      trace("ai.validation", { attempt: attempt + 1, outcome: "failed", reason, durationMs: Date.now() - validationStarted });
+      if (attempt) throw new FlowError(reason, "Non ho potuto interpretare la modifica. La bozza precedente è conservata.");
       messages.push({ role: "assistant", content: reply }, { role: "user", content:
-        `Risposta non valida: ${error instanceof Error ? error.message : "formato"}. Rispondi con il contratto JSON. Se mancano dati usa action ask. Non riscrivere il testo.` });
+        `Proposta non valida (${reason}). Per eliminare usa delete del frammento corrente; conserva la località obbligatoria. Se il target è ambiguo chiedi quale; se manca il nuovo testo per una sostituzione chiedilo. Non restituire operazioni senza effetto. Non riusare la stessa apparizione originale in più campi. Se non puoi applicare la modifica usa ask. Rispondi con il contratto JSON, senza riscrivere il testo.` });
     }
   }
   throw new Error("Risposta non valida.");

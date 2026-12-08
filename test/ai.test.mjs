@@ -87,3 +87,24 @@ test('the installed SDK performs only two HTTP attempts on repeated 500s, with f
   await assert.rejects(h.api.chat('test', original(), context()));
   assert.equal(requests, 2);
 });
+
+test('HTTP telemetry sees SDK retries without logging headers or request bodies', async () => {
+  const { default: ActualOpenAI } = await import('openai');
+  const logs = [];
+  let requests = 0;
+  const h = await sourceHarness('ai/chat.ts', { openai: { default: ActualOpenAI }, 'config.ts': { config } }, {
+    console: { log: line => logs.push(JSON.parse(line)), error() {}, warn() {} },
+    fetch: async () => {
+      requests++;
+      return new Response(JSON.stringify(requests === 1 ? { error: { message: 'SECRET SERVER MESSAGE' } } : {
+        model: 'grok-4.3', usage: { total_tokens: 30 }, choices: [{ message: { content: response(sample()) } }],
+      }), { status: requests === 1 ? 500 : 200, headers: { 'content-type': 'application/json', 'retry-after-ms': '1' } });
+    },
+  });
+  await h.api.chat('PRIVATE-JID', original(), context());
+  assert.equal(requests, 2);
+  assert.equal(logs.filter(log => log.stage === 'ai.http').length, 2);
+  assert.equal(logs.filter(log => log.stage === 'ai.request').length, 1);
+  assert.ok(!JSON.stringify(logs).includes('SECRET'));
+  assert.ok(!JSON.stringify(logs).includes('offline-only'));
+});

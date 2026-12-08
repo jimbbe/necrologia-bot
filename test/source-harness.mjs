@@ -2,10 +2,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
 import * as nodeModule from 'node:module';
+import * as crypto from 'node:crypto';
+import * as asyncHooks from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(fileURLToPath(new URL('../src/', import.meta.url)));
 export async function sourceHarness(entry, mocks = {}, globals = {}) {
+  mocks = { 'node:crypto': crypto, 'node:async_hooks': asyncHooks, ...mocks };
   const timers = new Map();
   let timerId = 0;
   const context = vm.createContext({
@@ -16,7 +19,13 @@ export async function sourceHarness(entry, mocks = {}, globals = {}) {
     ...globals,
   });
   const cache = new Map();
-  async function getModule(filename) {
+  const loading = new Map();
+  function getModule(filename) {
+    if (cache.has(filename)) return Promise.resolve(cache.get(filename));
+    if (!loading.has(filename)) loading.set(filename, loadModule(filename));
+    return loading.get(filename);
+  }
+  async function loadModule(filename) {
     if (cache.has(filename)) return cache.get(filename);
     if (Object.hasOwn(mocks, filename)) {
       const value = mocks[filename];

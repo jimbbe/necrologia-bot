@@ -1,4 +1,6 @@
 import type { NecrologioData } from "./session.js";
+import { FlowError } from "./errors.js";
+import { trace } from "./telemetry.js";
 
 export const textFields = [
   "titolo_necrologio", "versetto", "testo_apertura", "titolo_defunto",
@@ -23,42 +25,42 @@ export const comuneCodes: Record<string, string> = {
 };
 
 export function visibleName(data: NecrologioData): string {
-  if (!data.nome_visualizzato?.trim()) throw new Error("Manca il nome da mostrare.");
+  if (!data.nome_visualizzato?.trim()) throw new FlowError("invalid_draft", "Manca il nome da mostrare.");
   return data.nome_visualizzato;
 }
 
 export function validateDraft(value: unknown): NecrologioData {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Dati non validi.");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new FlowError("invalid_draft", "Dati non validi.");
   const data = value as Record<string, unknown>;
   for (const [key, item] of Object.entries(data)) {
     if (!editableFields.has(key) || (key === "foto_colonne"
       ? item !== 1 && item !== 2
-      : typeof item !== "string" || item.length > 12000)) throw new Error(`Campo non valido: ${key}`);
+      : typeof item !== "string" || item.length > 12000)) throw new FlowError("invalid_draft", `Campo non valido: ${key}`);
   }
-  if (!types.includes(data.tipologia as string)) throw new Error("Tipologia non valida.");
+  if (!types.includes(data.tipologia as string)) throw new FlowError("invalid_draft", "Tipologia non valida.");
   const required = ["cognome_defunto", "nome_defunto", "nome_visualizzato", "localita"];
   if (["partecipazione", "annuncio_famiglia"].includes(data.tipologia as string)) required.push("testo_apertura");
   if (data.tipologia === "annuncio_famiglia") required.push("comune_nascita", "comune_morte", "data_morte");
   if (data.tipologia === "anniversario") required.push("data_morte", "data_anniversario", "titolo_necrologio");
   if (data.tipologia === "ringraziamento-trigesimo") required.push("titolo_necrologio");
   if (required.some(key => typeof data[key] !== "string" || !(data[key] as string).trim())) {
-    throw new Error(`Servono: ${required.filter(key => !String(data[key] ?? "").trim()).join(", ")}.`);
+    throw new FlowError("required_field", "Manca un campo obbligatorio.");
   }
   for (const key of ["nome_defunto", "cognome_defunto", "nome_visualizzato"]) {
-    if ((data[key] as string).length > 200 || /[\r\n]/.test(data[key] as string)) throw new Error("Nome non valido.");
+    if ((data[key] as string).length > 200 || /[\r\n]/.test(data[key] as string)) throw new FlowError("invalid_draft", "Nome non valido.");
   }
-  if (data.simbolo && !["croce_cristiana", "croce_david"].includes(data.simbolo as string)) throw new Error("Simbolo non valido.");
-  if (data.foto_tipo && !["colore", "bn"].includes(data.foto_tipo as string)) throw new Error("Foto non valida.");
+  if (data.simbolo && !["croce_cristiana", "croce_david"].includes(data.simbolo as string)) throw new FlowError("invalid_draft", "Simbolo non valido.");
+  if (data.foto_tipo && !["colore", "bn"].includes(data.foto_tipo as string)) throw new FlowError("invalid_draft", "Foto non valida.");
   for (const key of ["comune_nascita", "comune_morte"]) {
-    if (data[key] && !/^\d{6}$/.test(data[key] as string)) throw new Error("Codice comune non valido.");
+    if (data[key] && !/^\d{6}$/.test(data[key] as string)) throw new FlowError("invalid_draft", "Codice comune non valido.");
   }
   for (const key of ["data_morte", "data_anniversario"]) {
     if (!data[key]) continue;
     const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(data[key] as string);
-    if (!match) throw new Error("Data non valida: usare gg/mm/aaaa.");
+    if (!match) throw new FlowError("invalid_draft", "Data non valida: usare gg/mm/aaaa.");
     const [, day, month, year] = match.map(Number);
     const date = new Date(Date.UTC(year, month - 1, day));
-    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) throw new Error("Data non valida.");
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) throw new FlowError("invalid_draft", "Data non valida.");
   }
   return { ...data } as unknown as NecrologioData;
 }
@@ -68,11 +70,33 @@ export function validateDraft(value: unknown): NecrologioData {
 export function validateSourceFidelity(data: NecrologioData, sources: readonly string[]): void {
   const rendered = normalize(textFields.map(key => data[key] || "").join("\n"));
   for (const name of [data.nome_defunto, data.cognome_defunto]) {
-    if (!sources.some(source => normalize(source).toLocaleLowerCase("it").includes(normalize(name).toLocaleLowerCase("it")))) throw new Error("Identità non presente nei messaggi originali.");
+    if (!sources.some(source => normalize(source).toLocaleLowerCase("it").includes(normalize(name).toLocaleLowerCase("it")))) throw new FlowError("invalid_draft", "Identità non presente nei messaggi originali.");
   }
   for (const key of textFields) {
     const value = data[key];
-    if (value && !sources.some(source => source.includes(value))) throw new Error(`Il testo di ${key} non è una copia letterale.`);
+    if (value && !sources.some(source => source.includes(value))) throw new FlowError("source_invented", "Un campo non è una copia letterale.");
+  }
+  // A source occurrence can belong to only one visible field. Allocate longest
+  // fragments first so a name inside a greeting cannot steal its standalone name.
+  const available = sources.map(source => source.replace(/^(?:fai|crea|prepara|scrivi)\s+(?:(?:una?|un)\s+)?(?:partecipazione|annuncio(?: famiglia)?|anniversario|ringraziamento(?:-trigesimo)?)\s+per\s+.+$/gim,
+    line => " ".repeat(line.length)));
+  const occupied = available.map(source => new Uint8Array(source.length));
+  const values = textFields.filter(key => data[key]).sort((a, b) => data[b]!.length - data[a]!.length);
+  for (const key of values) {
+    const value = data[key]!;
+    let found = false;
+    for (let i = 0; i < available.length && !found; i++) {
+      // A display name supplied only in the instruction header is legitimate;
+      // prose fields must never copy that instruction into the announcement.
+      const source = key === "nome_visualizzato" ? sources[i] : available[i];
+      for (let at = source.indexOf(value); at >= 0; at = source.indexOf(value, at + 1)) {
+        if (occupied[i].subarray(at, at + value.length).some(Boolean)) continue;
+        occupied[i].fill(1, at, at + value.length);
+        found = true;
+        break;
+      }
+    }
+    if (!found) throw new FlowError("source_overlap", "Una stessa parte dell'originale compare in più campi.");
   }
   for (const source of sources) {
     let cursor = 0;
@@ -92,70 +116,170 @@ export function validateSourceFidelity(data: NecrologioData, sources: readonly s
       if ((labelled || lines.length === 1) && code && [data.comune_nascita, data.comune_morte].includes(code)) continue;
       if (lines.length > 1 && identities.slice(1).some(name => name.toLocaleLowerCase("it") === line.toLocaleLowerCase("it"))) {
         if (visibleName(data) !== line || [...bodyFields].some(field => String(data[field as keyof NecrologioData] || "").split(/\r?\n/).some(part => part.trim() === line))) {
-          throw new Error("Il nome su riga separata deve comparire una sola volta e senza aggiunte.");
+          throw new FlowError("invalid_draft", "Il nome su riga separata deve comparire una sola volta e senza aggiunte.");
         }
       }
       const position = rendered.indexOf(normalize(candidate), cursor);
-      if (position < 0) throw new Error("Un passaggio originale manca o è stato spostato. Conservo l'originale.");
+      if (position < 0) throw new FlowError("source_missing", "Un passaggio originale manca o è stato spostato. Conservo l'originale.");
       cursor = position + normalize(candidate).length;
     }
   }
+}
+
+export function prepareInitialDraft(value: unknown, sources: readonly string[]): NecrologioData {
+  const data = validateDraft(value);
+  let overlap: unknown;
+  try { validateSourceFidelity(data, sources); return data; }
+  catch (error) {
+    if (!(error instanceof FlowError) || error.reason !== "source_overlap") throw error;
+    overlap = error;
+  }
+  // Repair only the demonstrated extraction overlap: one original standalone
+  // locality copied both into the end of the closing and the locality field.
+  // Validate the entire repaired result; never deduplicate arbitrary prose.
+  const locality = data.localita!;
+  const lines = sources.flatMap(source => source.split(/\r?\n/));
+  const closing = data.testo_chiusura || "";
+  const suffix = /\r?\n[^\r\n]*$/.exec(closing);
+  if (lines.filter(line => line.trim() === locality).length === 1
+    && suffix && suffix[0].trim() === locality) {
+    const candidate = { ...data, testo_chiusura: closing.slice(0, suffix.index) };
+    validateSourceFidelity(candidate, sources);
+    trace("draft.repaired", { reason: "source_overlap", field: "testo_chiusura", removedChars: suffix[0].length });
+    return candidate;
+  }
+  throw overlap;
 }
 
 export type DraftEdit =
   | { op: "remove_surname" }
   | { op: "replace"; field: string; before: string; after: string }
   | { op: "set"; field: string; before: string | number; value: string | number }
+  | { op: "delete"; field: string; text: string; before_context?: string; after_context?: string }
   | { op: "move"; from: string; to: string; text: string; position?: "start" | "end" };
 
 export function isEditRequest(message: string): boolean {
-  return /^(?:no[,.:!]?\s*)?(?:togli|rimuovi|elimina|leva|ometti|metti|sposta|sostituisci|cambia|correggi|aggiungi|inserisci|usa|scrivi|lascia|voglio|vorrei|puoi\s+(?:togliere|rimuovere|mettere|spostare|cambiare|sostituire))\b/iu.test(message.trim());
+  return /\b(?:togli(?:lo|la|li|le|ere)?|rimuovi(?:lo|la|li|le)?|rimuovere|elimina(?:lo|la|li|le|re)?|leva(?:lo|la|li|le|re)?|ometti|omettere|metti|mettere|sposta(?:lo|la|li|le|re)?|sostituisci|sostituire|cambia(?:lo|la|li|le|re)?|correggi|aggiungi|inserisci|usa|scrivi|lascia|voglio|vorrei)\b/iu.test(message);
 }
 
-export function applyEdits(current: NecrologioData, operations: unknown, request: string): NecrologioData {
-  if (!isEditRequest(request) || !Array.isArray(operations) || !operations.length || operations.length > 8) throw new Error("Indica una modifica precisa.");
+export function isReadOnlyRequest(message: string): boolean {
+  if (/^non\s+(?:togliere|rimuovere|eliminare|cambiare|modificare)\b[^,;.!?]*[.!?]?$/iu.test(message.trim())) return true;
+  if (isEditRequest(message)) return false;
+  return /^(?:(?:ok|sì|si|va bene|no|grazie)[.!?]*$|dove\b|che testo\b|qual[eè] testo\b|mostra(?:mi)?\b|fammi vedere\b|hai\b|non hai\b)/iu.test(message.trim());
+}
+
+const removalRequest = (request: string) => /\b(?:togli(?:lo|la|li|le|ere)?|rimuovi(?:lo|la|li|le)?|rimuovere|elimina(?:lo|la|li|le|re)?|leva(?:lo|la|li|le|re)?|ometti|svuota)\b/iu.test(request);
+const fold = (value: string) => value.toLocaleLowerCase("it");
+const localityCount = (data: NecrologioData) => textFields.reduce((count, key) =>
+  count + fold(String(data[key] || "")).split(fold(data.localita!)).length - 1, 0);
+const duplicateLocalityRequest = (data: NecrologioData, request: string) => removalRequest(request)
+  && /\b(?:doppio|doppia|duplicato|duplicata)\b/iu.test(request) && fold(request).includes(fold(data.localita!));
+
+export function requestAlreadySatisfied(data: NecrologioData, request: string): boolean {
+  if (!removalRequest(request)) return false;
+  const surname = /^(?:no[,.:!]?\s*)?(?:togli|rimuovi|elimina|leva|ometti)\s+(.+?)[.!]?$/iu.exec(request.trim());
+  if (surname && ["cognome", "il cognome", fold(data.cognome_defunto)].includes(fold(surname[1]))
+    && !fold(visibleName(data)).includes(fold(data.cognome_defunto))) return true;
+  return duplicateLocalityRequest(data, request) && localityCount(data) === 1;
+}
+
+function locate(text: string, target: string, metrics: { phase: "proposal" | "apply"; field: string; operationIndex: number }, beforeContext?: string, afterContext?: string): { start: number; end: number } {
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const matches = [...text.matchAll(new RegExp(escaped, "giu"))].filter(match =>
+    (beforeContext === undefined || fold(text.slice(0, match.index).trimEnd()).endsWith(fold(beforeContext.trimEnd())))
+    && (afterContext === undefined || fold(text.slice(match.index! + match[0].length).trimStart()).startsWith(fold(afterContext.trimStart()))));
+  trace("edit.operation", { ...metrics, matchCount: matches.length });
+  if (!matches.length) throw new FlowError("target_missing", "Non trovo quel passaggio nella bozza corrente.");
+  if (matches.length !== 1) throw new FlowError("ambiguous", "Il passaggio compare più volte: indica quale.");
+  return { start: matches[0].index!, end: matches[0].index! + matches[0][0].length };
+}
+
+function deleteSlice(value: string, start: number, end: number): string {
+  const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+  const nextLine = value.indexOf("\n", end);
+  const lineEnd = nextLine < 0 ? value.length : nextLine;
+  if (!value.slice(lineStart, start).trim() && !value.slice(end, lineEnd).trim()) {
+    if (nextLine >= 0) return value.slice(0, lineStart) + value.slice(nextLine + 1);
+    return value.slice(0, lineStart ? lineStart - (value[lineStart - 2] === "\r" ? 2 : 1) : 0);
+  }
+  return value.slice(0, start) + value.slice(end);
+}
+
+export function applyEdits(current: NecrologioData, operations: unknown, request: string, phase: "proposal" | "apply" = "apply"): NecrologioData {
+  const started = Date.now();
+  if (isReadOnlyRequest(request)) throw new FlowError("edit_not_authorized", "Una domanda non autorizza modifiche.");
+  if (!Array.isArray(operations) || !operations.length || operations.length > 8) throw new FlowError("invalid_operation", "Indica una modifica precisa.");
   const data = { ...current } as unknown as Record<string, string | number>;
   const readField = (key: unknown) => {
-    if (typeof key !== "string" || !editableFields.has(key)) throw new Error("Campo di modifica non valido.");
+    if (typeof key !== "string" || !editableFields.has(key)) throw new FlowError("invalid_operation", "Campo di modifica non valido.");
     return key;
   };
-  for (const item of operations) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Modifica non valida.");
+  for (const [index, item] of operations.entries()) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new FlowError("invalid_operation", "Modifica non valida.");
     const op = item as Record<string, unknown>;
+    trace("edit.operation", { phase, operationIndex: index, operation: String(op.op), field: String(op.field || op.from || "nome_visualizzato") });
     if (op.op === "remove_surname") {
-      if (!/\b(?:togli|rimuovi|elimina|leva|ometti|togliere|rimuovere)\b/iu.test(request)
-        || (!/\bcognome\b/iu.test(request) && !request.toLocaleLowerCase("it").includes(current.cognome_defunto.toLocaleLowerCase("it")))) throw new Error("Conferma quale cognome togliere.");
+      if (!removalRequest(request)
+        || (!/\bcognome\b/iu.test(request) && !request.toLocaleLowerCase("it").includes(current.cognome_defunto.toLocaleLowerCase("it")))) throw new FlowError("edit_not_authorized", "Conferma quale cognome togliere.");
       const name = String(data.nome_visualizzato);
       const surname = current.cognome_defunto;
       const start = name.toLocaleLowerCase("it").indexOf(surname.toLocaleLowerCase("it"));
       if (start >= 0) {
-        if ((start && name[start - 1] !== " ") || (start + surname.length < name.length && name[start + surname.length] !== " ")) throw new Error("Cognome ambiguo.");
+        if ((start && name[start - 1] !== " ") || (start + surname.length < name.length && name[start + surname.length] !== " ")) throw new FlowError("ambiguous", "Cognome ambiguo.");
         data.nome_visualizzato = (name.slice(0, start) + name.slice(start + surname.length)).trim().replace(/ {2,}/g, " ");
       }
+    } else if (op.op === "delete") {
+      const field = readField(op.field);
+      if (!removalRequest(request)) throw new FlowError("edit_not_authorized", "Conferma quale passaggio eliminare.");
+      if (typeof op.text !== "string" || !op.text || [op.before_context, op.after_context].some(value => value !== undefined && (typeof value !== "string" || !value.trim()))) throw new FlowError("invalid_operation", "Eliminazione non valida.");
+      const before = String(data[field] || "");
+      const range = locate(before, op.text, { phase, field, operationIndex: index }, op.before_context as string | undefined, op.after_context as string | undefined);
+      data[field] = deleteSlice(before, range.start, range.end);
+      trace("edit.operation", { phase, operationIndex: index, operation: "delete", field, removedChars: before.length - String(data[field]).length, matchCount: 1 });
     } else if (op.op === "move") {
       const from = readField(op.from), to = readField(op.to);
-      if (!bodyFields.has(from) || !bodyFields.has(to) || from === to || typeof op.text !== "string" || !op.text) throw new Error("Spostamento non valido.");
+      if (!bodyFields.has(from) || !bodyFields.has(to) || from === to || typeof op.text !== "string" || !op.text) throw new FlowError("invalid_draft", "Spostamento non valido.");
       const old = String(data[from] || "");
-      if (old.split(op.text).length !== 2) throw new Error("Il passaggio da spostare è assente o ambiguo.");
-      if (op.position !== undefined && op.position !== "start" && op.position !== "end") throw new Error("Posizione non valida.");
+      if (old.split(op.text).length !== 2) throw new FlowError(old.includes(op.text) ? "ambiguous" : "target_missing", "Il passaggio da spostare è assente o ambiguo.");
+      if (op.position !== undefined && op.position !== "start" && op.position !== "end") throw new FlowError("invalid_draft", "Posizione non valida.");
       data[from] = old.replace(op.text, "");
       data[to] = !data[to] ? op.text : op.position === "end" ? `${data[to]}\n${op.text}` : `${op.text}\n${data[to]}`;
     } else if (op.op === "set" || op.op === "replace") {
       const field = readField(op.field);
       const before = data[field] ?? "";
       const value = op.op === "set" ? op.value : op.after;
-      if ((typeof value !== "string" && typeof value !== "number") || (value === "" && !/\b(?:togli|rimuovi|elimina|leva|svuota)\b/iu.test(request))
-        || (value !== "" && !request.includes(String(value)))) throw new Error("Il nuovo testo deve essere indicato esattamente nella richiesta.");
+      if ((typeof value !== "string" && typeof value !== "number") || (value === "" && !removalRequest(request))
+        || (value !== "" && !request.includes(String(value)))) throw new FlowError("new_text_missing", "Il nuovo testo deve essere indicato esattamente nella richiesta.");
       if (op.op === "set") {
-        if (before !== op.before) throw new Error("La bozza è cambiata: modifica non applicata.");
+        if (before !== op.before) throw new FlowError("stale_draft", "La bozza è cambiata: modifica non applicata.");
         data[field] = value;
       } else {
-        if (typeof before !== "string" || typeof op.before !== "string" || !op.before || before.split(op.before).length !== 2) throw new Error("Testo da sostituire assente o ambiguo.");
-        data[field] = before.replace(op.before, String(value));
+        if (typeof before !== "string" || typeof op.before !== "string" || !op.before) throw new FlowError("invalid_operation", "Sostituzione non valida.");
+        const range = locate(before, op.before, { phase, field, operationIndex: index });
+        data[field] = value === "" ? deleteSlice(before, range.start, range.end) : before.slice(0, range.start) + value + before.slice(range.end);
       }
-    } else throw new Error("Operazione non supportata.");
+    } else throw new FlowError("invalid_operation", "Operazione non supportata.");
   }
-  return validateDraft(data);
+  const result = validateDraft(data);
+  if (draftFingerprint(current) === draftFingerprint(result)) throw new FlowError("unchanged", "La proposta non cambia la bozza.");
+  const changed = [...new Set([...Object.keys(current), ...Object.keys(result)])]
+    .filter(key => result[key as keyof NecrologioData] !== current[key as keyof NecrologioData]);
+  if (duplicateLocalityRequest(current, request)) {
+    const field = changed[0] as keyof NecrologioData;
+    const before = String(current[field] || ""), after = String(result[field] || "");
+    const locality = current.localita!;
+    let exactDeletion = false;
+    for (let at = before.indexOf(locality); at >= 0; at = before.indexOf(locality, at + 1)) {
+      if (deleteSlice(before, at, at + locality.length) === after) exactDeletion = true;
+    }
+    if (changed.length !== 1 || !bodyFields.has(field) || result.localita !== current.localita
+      || !exactDeletion || localityCount(result) !== 1) {
+      throw new FlowError("intent_unresolved", "La proposta non elimina soltanto la copia superflua della località.");
+    }
+  }
+  trace("edit.result", { phase, outcome: "applied", operationCount: operations.length,
+    changedFields: changed.length, durationMs: Date.now() - started });
+  return result;
 }
 
 export function draftFingerprint(data: NecrologioData): string {

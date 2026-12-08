@@ -4,11 +4,12 @@ set -Eeuo pipefail
 umask 077
 app_dir=/docker/necrologia-bot
 container=necrologia-bot
-previous_ref=jimbe01/necrologia-bot@sha256:02ff5b123a847913d53e6e8a6fb2492bd25a0c973cf0347c9a1c354f66e330bd
-previous_revision=6e85c270f330959e7a8c0b27c33d87f299c29702
-# Immutable candidate verified in CI run 48131747341.
-revision=ec2808a728659ccbc9d3fc43034a670d93b00917
-candidate=jimbe01/necrologia-bot@sha256:7d309c1db62d81d896c2c1953733e15abff0b663bd8a412aad9e41301d10b907
+previous_ref=jimbe01/necrologia-bot@sha256:7d309c1db62d81d896c2c1953733e15abff0b663bd8a412aad9e41301d10b907
+previous_revision=ec2808a728659ccbc9d3fc43034a670d93b00917
+# Immutable candidate verified in CI run 48138608012 (build and production patch).
+revision=16316304cd964be9d61afea6885bb324a031e96c
+candidate=jimbe01/necrologia-bot@sha256:74b2c1af4a1938e68cd183383b878ba7e6df57ed0f04896f99059e12979f3a20
+[[ "$revision" =~ ^[0-9a-f]{40}$ && "$candidate" =~ ^jimbe01/necrologia-bot@sha256:[0-9a-f]{64}$ ]] || { echo 'Candidate is not verified and pinned; bot was not changed.'; exit 1; }
 
 [[ $(id -u) == 0 ]] || { echo 'Run as root on the VPS.'; exit 1; }
 cd "$app_dir"
@@ -154,6 +155,9 @@ recover() {
   result=$?
   trap - ERR
   if [[ "$stopped" == 1 ]]; then
+    # Capture evidence before Compose recreates the container for rollback.
+    docker inspect "$container" > "$backup/container.failed.json" 2>/dev/null || true
+    docker logs --tail 3000 "$container" > "$backup/candidate.failed.log" 2>&1 || true
     echo 'Deployment failed; recovering the previous text candidate in test mode.'
     bash "$backup/rollback.sh" > "$backup/recovery.log" 2>&1 || echo "Automatic recovery failed. Inspect private evidence: $backup"
   fi
@@ -182,6 +186,7 @@ import json, sys
 c = json.load(open(sys.argv[1]))[0]
 env = dict(item.split('=', 1) for item in c['Config']['Env'])
 assert c['State']['Running'] and c['Config']['Image'] == sys.argv[2] and c['Image'] == sys.argv[3], 'Unexpected candidate runtime.'
+assert c['RestartCount'] == 0 and not c['State']['OOMKilled'], 'Candidate already restarted or was OOM killed.'
 assert env.get('PREVIEW_ONLY') == env.get('DRY_RUN') == 'true', 'Test flags were not applied.'
 print('Verified runtime: PREVIEW_ONLY=true DRY_RUN=true')
 PY
@@ -192,17 +197,51 @@ for attempt in {1..12}; do
   sleep 5
 done
 [[ "$ready" == 1 ]]
-sleep 15
-docker exec "$container" node -e "$health_code" > "$backup/health.json"
-docker logs --tail 250 "$container" > "$backup/candidate.log" 2>&1
+echo 'Observing the candidate for at least five minutes; do not send test messages yet.'
+for attempt in {1..30}; do
+  sleep 10
+  docker inspect "$container" > "$backup/container.check.json"
+  docker exec "$container" node -e "$health_code" > "$backup/health.json"
+  python3 - "$backup/container.candidate.json" "$backup/container.check.json" "$backup/health.json" "$attempt" <<'PY'
+import json, sys
+baseline, current, health = [json.load(open(name)) for name in sys.argv[1:4]]
+baseline, current = baseline[0], current[0]
+assert current['Id'] == baseline['Id'] and current['Image'] == baseline['Image'], 'Candidate container or image changed during observation.'
+assert current['State']['Running'] and not current['State']['OOMKilled'], 'Candidate stopped or was OOM killed.'
+assert current['RestartCount'] == baseline['RestartCount'] == 0, 'Candidate restarted during observation.'
+assert current['State']['StartedAt'] == baseline['State']['StartedAt'], 'Process start changed during observation.'
+assert health.get('status') == 'ok', 'Health is not OK.'
+if int(sys.argv[4]) >= 28:
+    assert health.get('waStatus') == 'open', 'WhatsApp was not open during the final observation samples.'
+PY
+  if (( attempt % 3 == 0 )); then printf 'Stability: %ss elapsed; same container/start, zero restarts.\n' "$((attempt * 10))"; fi
+done
+started_at=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["State"]["StartedAt"])' "$backup/container.candidate.json")
+docker logs --since "$started_at" "$container" > "$backup/candidate.log" 2>&1
 cat "$backup/health.json"
 python3 - "$backup/candidate.log" <<'PY'
-import re, sys
+import json, re, sys
+from collections import Counter
 log = open(sys.argv[1], errors='replace').read()
 print('WA versions observed:', ', '.join(re.findall(r'Usando WA version: ([0-9.]+)', log)) or 'not yet reported')
 print('Disconnect codes observed:', ', '.join(re.findall(r'Conexi.n cerrada \(c.digo: ([0-9]+)', log)) or 'none')
+outcomes, server_codes = Counter(), Counter()
+for line in log.splitlines():
+    try:
+        item = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(item, dict) or item.get('event') != 'wa.retry' or item.get('schema') != 1 or item.get('stage') != 'end':
+        continue
+    if item.get('outcome') in ('failed', 'limit', 'request_completed', 'skipped_closed', 'skipped_unavailable'):
+        outcomes[item['outcome']] += 1
+    code = item.get('serverCode')
+    if item.get('outcome') == 'failed' and type(code) is int and 0 <= code <= 99999:
+        server_codes[str(code)] += 1
+print('Recovery outcomes observed:', json.dumps(dict(outcomes), sort_keys=True))
+print('Recovery server codes observed:', json.dumps(dict(server_codes), sort_keys=True))
 PY
 stopped=0
 trap - ERR
 printf 'Candidate: %s\nRevision: %s\nRecovery: bash %s/rollback.sh\n' "$candidate" "$revision" "$backup"
-echo 'Edit/telemetry preview is running. Original Compose files and authentication were not changed. WhatsApp acceptance is still required.'
+echo 'Recovery guard preview passed five minutes without process restarts. Authentication and original Compose were preserved. WhatsApp conversational acceptance is still required.'

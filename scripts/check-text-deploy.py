@@ -21,7 +21,7 @@ from unittest.mock import patch
 script = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("deploy-text-preview.sh")
 source = script.read_text(encoding="utf-8")
 blocks = re.findall(r"<<'PY'\n(.*?)\nPY", source, re.S)
-assert len(blocks) == 5
+assert len(blocks) in (5, 6)
 for block in blocks:
     ast.parse(block)
 candidate = "jimbe01/necrologia-bot@sha256:" + "a" * 64
@@ -94,4 +94,29 @@ except AssertionError:
 else:
     raise AssertionError("A changed data mount was accepted")
 
-print("Deployment guards: 5 Python blocks parsed; valid fixture accepted; 8 unsafe fixtures rejected. No external calls.")
+if len(blocks) == 6:
+    baseline = {"Id": "candidate-id", "Image": "candidate-image", "RestartCount": 0,
+                "State": {"Running": True, "OOMKilled": False, "StartedAt": "fixed-start"}}
+    def check_stability(change=None, health=None):
+        current = copy.deepcopy(baseline)
+        if change: change(current)
+        with tempfile.TemporaryDirectory(prefix="necro-stability-") as directory:
+            root = Path(directory)
+            for name, value in [("baseline.json", [baseline]), ("current.json", [current]),
+                                ("health.json", health or {"status": "ok", "waStatus": "open"})]:
+                (root / name).write_text(json.dumps(value), encoding="utf-8")
+            with patch.object(sys, "argv", ["guard", str(root / "baseline.json"), str(root / "current.json"), str(root / "health.json"), "30"]):
+                exec(compile(blocks[4], "deploy-stability", "exec"), {})
+    check_stability()
+    failures = [lambda c: c.update(Id="replacement"), lambda c: c.update(Image="other-image"),
+                lambda c: c.update(RestartCount=1), lambda c: c["State"].update(StartedAt="new-start"),
+                lambda c: c["State"].update(Running=False), lambda c: c["State"].update(OOMKilled=True)]
+    for change in failures:
+        try: check_stability(change)
+        except AssertionError: pass
+        else: raise AssertionError("Unstable candidate accepted")
+    try: check_stability(health={"status": "ok", "waStatus": "close"})
+    except AssertionError: pass
+    else: raise AssertionError("Disconnected WhatsApp accepted")
+    print("Stability guard: valid fixture accepted; 7 unsafe fixtures rejected.")
+print(f"Deployment guards: {len(blocks)} Python blocks parsed; valid fixture accepted; 8 unsafe fixtures rejected. No external calls.")

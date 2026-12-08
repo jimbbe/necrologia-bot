@@ -138,3 +138,17 @@ La conversación natural ahora consulta a la IA también en turnos que antes ten
 Validación local: 79 pruebas aprobadas y build. Se sustituyeron pruebas que exigían las restricciones retiradas por regresiones de datos naturales, encabezado con localidad, conversación progresiva con negativa, consejo y aceptación de propuesta, reformulación, preguntas, dos sesiones, preservación de otros campos y confirmación concurrente. Se mantienen las 21 de conexión y verificaciones de formulario/privacidad. La cantidad menor respecto de 88 refleja el cambio de requisitos, no una validación más extensa de la IA: todas las respuestas del modelo son preparadas/simuladas. Falta aceptación real con el modelo configurado.
 
 El script reproduce-new-draft-friction.mjs ejecuta ahora las regresiones conversacionales actuales; las aserciones del defecto histórico están conservadas en 30ad45c. Próximo despliegue solo después de CI e imagen verificadas, con ambos flags, respaldo y rollback a 6e85c27. El script operativo histórico todavía apunta a 3.0.3 hasta fijar la nueva candidata; no ejecutarlo para instalar 3.0.4.
+
+## Candidata conversacional publicada y comprobada
+
+El usuario publicó `ec2808a728659ccbc9d3fc43034a670d93b00917` y actualizó el PR #2. El conector confirmó ese head, nuevo título conversacional y PR abierto en borrador sin merge. Git push del agente sigue bloqueado al iniciar el helper MSYS; SSH directo sigue rechazado antes de autenticar. No se cambiaron claves ni permisos.
+
+- Push CI: https://github.com/jimbbe/necrologia-bot/actions/runs/48131747341 . Verify 147709456485 y publish 147709818354 aprobados.
+- PR CI: https://github.com/jimbbe/necrologia-bot/actions/runs/48131757378 . Verify 147709493315 aprobado; publish omitido.
+- Logs de verify: npm ci completo, Node 20.20.2, 79 pruebas / 79 aprobadas / 0 fallos y build aprobado. Persisten las 24 vulnerabilidades informadas anteriormente; no se actualizaron dependencias.
+- Imagen: `jimbe01/necrologia-bot:3.0.4-ec2808a728659ccbc9d3fc43034a670d93b00917`.
+- Digest OCI: `sha256:7d309c1db62d81d896c2c1953733e15abff0b663bd8a412aad9e41301d10b907`. Verificado en exporting manifest list, containerimage.digest y Record candidate digest del job.
+- Se actualiza el script existente deploy-edit-preview.sh, sin crear otro mecanismo de despliegue: baseline 6e85c27/digest 02ff5b..., candidata ec2808a/digest 7d309c... . La versión anterior del script y la recuperación de cada despliegue quedan en Git y sus respaldos privados. Las protecciones de Compose, modos, exclusividad de datos, tar consistente y recuperación no cambian.
+- Se comprobaron cinco bloques Python y el preflight con un caso válido y ocho casos inseguros rechazados. Bash local sigue bloqueado; el comando remoto debe ejecutar bash -n antes de ejecutar. No se desplegó aún esta candidata al redactar este registro.
+
+Aceptación prevista: (1) texto completo ficticio con nombre y localidad en la instrucción, nombre con punto y topónimo dentro de la organización; (2) datos parciales aportados conversando, con preguntas específicas por lo que falta; (3) consejo de redacción, aceptación de la propuesta y modificación de un solo campo; (4) quitar apellido visible o mover un párrafo sin perder otros; (5) pregunta/negativa sin modificación; (6) confirmar en PREVIEW y abrir una segunda sesión independiente. No usar datos reales ni habilitar publicaciones durante el ensayo. Comparar contenido, no solo status=ok o ausencia de errores técnicos.

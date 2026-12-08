@@ -4,11 +4,11 @@ set -Eeuo pipefail
 umask 077
 app_dir=/docker/necrologia-bot
 container=necrologia-bot
-previous_ref=jimbe01/necrologia-bot@sha256:51d6a49073eaab8096193593b0403b60be28072828c15ccf7689083766bc7e8a
-previous_revision=cffd973002db93f75cb96029073f310398faab92
-# Immutable candidate verified in CI run 48120459952.
-revision=6e85c270f330959e7a8c0b27c33d87f299c29702
-candidate=jimbe01/necrologia-bot@sha256:02ff5b123a847913d53e6e8a6fb2492bd25a0c973cf0347c9a1c354f66e330bd
+previous_ref=jimbe01/necrologia-bot@sha256:02ff5b123a847913d53e6e8a6fb2492bd25a0c973cf0347c9a1c354f66e330bd
+previous_revision=6e85c270f330959e7a8c0b27c33d87f299c29702
+# Immutable candidate verified in CI run 48131747341.
+revision=ec2808a728659ccbc9d3fc43034a670d93b00917
+candidate=jimbe01/necrologia-bot@sha256:7d309c1db62d81d896c2c1953733e15abff0b663bd8a412aad9e41301d10b907
 
 [[ $(id -u) == 0 ]] || { echo 'Run as root on the VPS.'; exit 1; }
 cd "$app_dir"

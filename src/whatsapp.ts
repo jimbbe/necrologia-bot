@@ -1,6 +1,5 @@
 import makeWASocket, {
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
   DisconnectReason,
   downloadMediaMessage,
   WASocket,
@@ -110,7 +109,21 @@ setInterval(() => {
 
 let sock: WASocket | null = null;
 let currentOnMessage: OnMessageCallback | null = null;
-let isReconnecting = false;
+let connectionState: "close" | "connecting" | "open" = "close";
+let startPromise: Promise<void> | null = null;
+let manualOperation: Promise<void> = Promise.resolve();
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let stableTimer: ReturnType<typeof setTimeout> | null = null;
+let generation = 0;
+let stopped = false;
+let retryAttempt = 0;
+let versionRejections = 0;
+type WAVersion = [number, number, number];
+let cachedVersion: WAVersion | null = null;
+const credentialWrites = new Set<Promise<void>>();
+const VERSION_URL =
+  "https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/baileys-version.json";
+const RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 60_000];
 
 export type OnMessageCallback = (
   jid: string,
@@ -118,168 +131,296 @@ export type OnMessageCallback = (
   imageBuffer?: Buffer
 ) => void | Promise<void>;
 
+class VersionConfigurationError extends Error {}
+
+function parseVersion(value: unknown): WAVersion {
+  if (
+    !Array.isArray(value) || value.length !== 3 ||
+    !value.every((part) => Number.isSafeInteger(part) && part >= 0)
+  ) {
+    throw new VersionConfigurationError("La versión WA debe contener tres enteros no negativos");
+  }
+  return value as WAVersion;
+}
+
+async function resolveVersion(): Promise<WAVersion> {
+  const override = process.env.WA_VERSION?.trim();
+  if (override) {
+    if (!/^\d+\.\d+\.\d+$/.test(override)) {
+      throw new VersionConfigurationError("WA_VERSION debe tener formato 2.3000.revision");
+    }
+    const version = parseVersion(override.split(".").map(Number));
+    console.log("📌 Usando WA version: " + version.join(".") + " (WA_VERSION)");
+    return version;
+  }
+  if (cachedVersion) return cachedVersion;
+
+  const response = await fetch(VERSION_URL, { signal: AbortSignal.timeout(10_000) });
+  if (!response.ok) throw new Error("Consulta de versión WA: HTTP " + response.status);
+  const result = await response.json() as { version?: unknown };
+  cachedVersion = parseVersion(result?.version);
+  console.log("📌 Usando WA version: " + cachedVersion.join(".") + " (manifest de Baileys)");
+  return cachedVersion;
+}
+
+function cancelReconnect(): void {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+}
+
+function cancelStableTimer(): void {
+  if (stableTimer) clearTimeout(stableTimer);
+  stableTimer = null;
+}
+
+function scheduleReconnect(onMessage: OnMessageCallback, delayMs?: number): void {
+  if (stopped || reconnectTimer) return;
+  const delay = delayMs ?? RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)]!;
+  retryAttempt++;
+  const scheduledGeneration = generation;
+  console.log("🔄 Reconectando en " + delay / 1000 + "s (intento " + retryAttempt + ")");
+  bus.emit("wa:status", "reconnecting", "Reintento " + retryAttempt + " en " + delay / 1000 + "s");
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (!stopped && generation === scheduledGeneration) {
+      void startWhatsApp(onMessage);
+    }
+  }, delay);
+}
+
 export async function startWhatsApp(onMessage: OnMessageCallback): Promise<void> {
-  isReconnecting = false;
   currentOnMessage = onMessage;
+  if (stopped) return;
+  if (startPromise) return startPromise;
+  if (sock && connectionState !== "close") return;
 
-  // Ensure auth directory exists
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
+  const attemptGeneration = ++generation;
+  connectionState = "connecting";
+  bus.emit("wa:status", "connecting");
+  const task = (async () => {
+    await Promise.allSettled([...credentialWrites]);
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const version = await resolveVersion();
+    if (stopped || generation !== attemptGeneration) return;
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-  console.log(`📌 Usando WA version: ${version.join(".")}`);
+    const socket = makeWASocket({
+      auth: state,
+      version,
+      logger: errorInterceptLogger as any,
+      printQRInTerminal: false,
+    });
+    sock = socket;
+    const isCurrent = () => !stopped && generation === attemptGeneration && sock === socket;
 
-  sock = makeWASocket({
-    auth: state,
-    version,
-    logger: errorInterceptLogger as any,
-    printQRInTerminal: false,
-  });
+    socket.ev.on("creds.update", () => {
+      if (stopped || generation !== attemptGeneration) return;
+      const writing = saveCreds()
+        .catch((error: unknown) => console.error("❌ Error guardando credenciales WA:", error))
+        .finally(() => credentialWrites.delete(writing));
+      credentialWrites.add(writing);
+    });
 
-  sock.ev.on("creds.update", saveCreds);
-
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr) {
-      console.log("\n📱 Escaneá este QR con WhatsApp:\n");
-      qrcode.generate(qr, { small: true });
-      bus.emit("wa:qr", qr);
-    }
-
-    if (connection === "close") {
-      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      const errorMsg = (lastDisconnect?.error as Boom)?.message || "unknown";
-      console.log(`⚠️ Conexión cerrada (código: ${statusCode}, error: ${errorMsg})`);
-      bus.emit("wa:status", "close", `code=${statusCode} ${errorMsg}`);
-
-      if (isReconnecting) {
-        console.log("⏳ Reconexión ya en curso, ignorando cierre duplicado");
-        return;
+    socket.ev.on("connection.update", async (update) => {
+      if (!isCurrent()) return;
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        console.log("\n📱 Escaneá este QR con WhatsApp:\n");
+        qrcode.generate(qr, { small: true });
+        bus.emit("wa:qr", qr);
       }
-      isReconnecting = true;
-      bus.emit("wa:status", "reconnecting");
 
-      if (statusCode === DisconnectReason.loggedOut) {
-        console.log("❌ Sesión cerrada por WhatsApp.");
+      if (connection === "close") {
+        const error = lastDisconnect?.error as Boom | undefined;
+        const statusCode = error?.output?.statusCode;
+        const errorMsg = error?.message || "unknown";
+        const reason = (error?.data as { reason?: string } | undefined)?.reason;
+        console.log("⚠️ Conexión cerrada (código: " + statusCode + ", error: " + errorMsg + ", reason: " + (reason ?? "-") + ")");
+        sock = null;
+        connectionState = "close";
+        cancelStableTimer();
+        bus.emit("wa:status", "close", "code=" + statusCode + " " + errorMsg);
 
-        // Notify active sessions
-        if (onConnectionError) {
-          try { await onConnectionError(); } catch {}
+        if (
+          statusCode === DisconnectReason.loggedOut ||
+          statusCode === DisconnectReason.connectionReplaced ||
+          statusCode === DisconnectReason.forbidden ||
+          statusCode === DisconnectReason.multideviceMismatch ||
+          statusCode === DisconnectReason.badSession
+        ) {
+          stopped = true;
+          const detail = statusCode === DisconnectReason.loggedOut
+            ? "Sesión desvinculada. Usá Nuevo QR para volver a vincular; se conserva auth."
+            : "Conexión detenida (code=" + statusCode + "). Revisá el motivo antes de Reconectar.";
+          console.error("❌ " + detail);
+          bus.emit("wa:status", "close", detail);
+          if (statusCode === DisconnectReason.loggedOut && onConnectionError) {
+            try { await onConnectionError(); } catch {}
+          }
+          return;
         }
 
-        // Auto-cleanup auth and reconnect for QR
-        try {
-          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        } catch {}
-        console.log("🔄 Auth limpiado. Reconectando para nuevo QR en 5 segundos...");
-        setTimeout(() => startWhatsApp(onMessage), 5000);
-
-      } else if (statusCode === 440) {
-        // 440 = conflict (replaced by another session) — wait longer to avoid loop
-        console.log("⚠️ Conflicto: otra sesión activa. Reconectando en 10 segundos...");
-        setTimeout(() => startWhatsApp(onMessage), 10_000);
-      } else if (statusCode === 515 || statusCode === 408) {
-        // 515 = restart required, 408 = timeout — reconnect immediately
-        console.log("🔄 Reconectando inmediatamente...");
-        startWhatsApp(onMessage);
-      } else {
-        console.log("🔄 Reconectando en 3 segundos...");
-        setTimeout(() => startWhatsApp(onMessage), 3000);
-      }
-    }
-
-    if (connection === "open") {
-      console.log("✅ Conectado a WhatsApp");
-      decryptErrorCount = 0;
-      isReconnecting = false;
-      bus.emit("wa:status", "open");
-    }
-  });
-
-  sock.ev.on("messages.upsert", async ({ messages }) => {
-    for (const msg of messages) {
-      // Skip messages we sent ourselves
-      if (msg.key.fromMe) continue;
-
-      // Skip messages we already processed (echo loop protection)
-      const msgId = msg.key.id;
-      if (msgId && sentMessageIds.has(msgId)) continue;
-
-      // Skip broadcast and group messages
-      if (msg.key.remoteJid === "status@broadcast") continue;
-      if (msg.key.remoteJid?.endsWith("@g.us")) continue;
-
-      if (!msg.key.remoteJid) continue;
-
-      const allowDecision = checkAllowed(msg.key.remoteJid);
-      if (!allowDecision.allowed) {
-        console.warn(
-          `🚫 Mensaje bloqueado de ${allowDecision.incomingNumber || msg.key.remoteJid}: ${allowDecision.reason}`
-        );
-        continue;
+        if (statusCode === 405) {
+          cachedVersion = null;
+          versionRejections++;
+          if (versionRejections >= 3) {
+            stopped = true;
+            const detail = "WhatsApp rechazó la conexión 3 veces (405). Revisá compatibilidad; no se borró auth.";
+            console.error("❌ " + detail);
+            bus.emit("wa:status", "close", detail);
+            return;
+          }
+        }
+        scheduleReconnect(onMessage, statusCode === DisconnectReason.restartRequired ? 1_000 : undefined);
       }
 
-      if (allowDecision.matchType === "last6") {
-        console.log(
-          `✅ Whitelist: ${allowDecision.incomingNumber} autorizado por últimos 6 dígitos de ${allowDecision.matchedNumber}`
-        );
-      } else {
-        console.log(`✅ Whitelist: ${allowDecision.incomingNumber} autorizado por match exacto`);
+      if (connection === "open") {
+        connectionState = "open";
+        console.log("✅ Conectado a WhatsApp");
+        decryptErrorCount = 0;
+        bus.emit("wa:status", "open");
+        cancelStableTimer();
+        stableTimer = setTimeout(() => {
+          stableTimer = null;
+          if (isCurrent()) {
+            retryAttempt = 0;
+            versionRejections = 0;
+          }
+        }, 30_000);
       }
+    });
 
-      // Extract text from regular messages
-      let text =
-        msg.message?.conversation ||
-        msg.message?.extendedTextMessage?.text;
+    socket.ev.on("messages.upsert", async ({ messages }) => {
+      for (const msg of messages) {
+        if (!isCurrent()) return;
+        // Skip messages we sent ourselves
+        if (msg.key.fromMe) continue;
 
-      let imageBuffer: Buffer | undefined;
+        // Skip messages we already processed (echo loop protection)
+        const msgId = msg.key.id;
+        if (msgId && sentMessageIds.has(msgId)) continue;
 
-      // Handle image messages
-      if (msg.message?.imageMessage) {
-        try {
-          console.log(`📷 Imagen recibida de ${msg.key.remoteJid}`);
-          imageBuffer = await downloadMediaMessage(msg, "buffer", {}) as Buffer;
-          text = msg.message.imageMessage.caption || "[foto]";
-        } catch (error) {
-          console.error("❌ Error descargando imagen:", error);
+        // Skip broadcast and group messages
+        if (msg.key.remoteJid === "status@broadcast") continue;
+        if (msg.key.remoteJid?.endsWith("@g.us")) continue;
+
+        if (!msg.key.remoteJid) continue;
+
+        const allowDecision = checkAllowed(msg.key.remoteJid);
+        if (!allowDecision.allowed) {
+          console.warn(
+            `🚫 Mensaje bloqueado de ${allowDecision.incomingNumber || msg.key.remoteJid}: ${allowDecision.reason}`
+          );
           continue;
         }
-      }
 
-      // Handle voice/audio messages
-      if (!text && msg.message?.audioMessage) {
+        if (allowDecision.matchType === "last6") {
+          console.log(
+            `✅ Whitelist: ${allowDecision.incomingNumber} autorizado por últimos 6 dígitos de ${allowDecision.matchedNumber}`
+          );
+        } else {
+          console.log(`✅ Whitelist: ${allowDecision.incomingNumber} autorizado por match exacto`);
+        }
+
+        // Extract text from regular messages
+        let text =
+          msg.message?.conversation ||
+          msg.message?.extendedTextMessage?.text;
+
+        let imageBuffer: Buffer | undefined;
+
+        // Handle image messages
+        if (msg.message?.imageMessage) {
+          try {
+            console.log(`📷 Imagen recibida de ${msg.key.remoteJid}`);
+            imageBuffer = await downloadMediaMessage(msg, "buffer", {}) as Buffer;
+            text = msg.message.imageMessage.caption || "[foto]";
+          } catch (error) {
+            console.error("❌ Error descargando imagen:", error);
+            continue;
+          }
+        }
+
+        // Handle voice/audio messages
+        if (!text && msg.message?.audioMessage) {
+          try {
+            console.log(`🎤 Audio recibido de ${msg.key.remoteJid}, transcribiendo...`);
+            const buffer = await downloadMediaMessage(msg, "buffer", {});
+            const mimetype = msg.message.audioMessage.mimetype || "audio/ogg; codecs=opus";
+            text = await transcribeAudio(buffer as Buffer, mimetype);
+            console.log(`📝 Transcripción: ${text.substring(0, 80)}...`);
+          } catch (error) {
+            console.error("❌ Error transcribiendo audio:", error);
+            continue;
+          }
+        }
+
+        if (!text) continue;
+
+        // Reset decrypt error counter on successful message receipt
+        decryptErrorCount = 0;
+
+        console.log(`📩 Mensaje de ${msg.key.remoteJid}: ${text.substring(0, 80)}...`);
+        bus.emit("msg:received", msg.key.remoteJid, text.substring(0, 100));
+
+        if (!isCurrent()) return;
         try {
-          console.log(`🎤 Audio recibido de ${msg.key.remoteJid}, transcribiendo...`);
-          const buffer = await downloadMediaMessage(msg, "buffer", {});
-          const mimetype = msg.message.audioMessage.mimetype || "audio/ogg; codecs=opus";
-          text = await transcribeAudio(buffer as Buffer, mimetype);
-          console.log(`📝 Transcripción: ${text.substring(0, 80)}...`);
+          await onMessage(msg.key.remoteJid, text, imageBuffer);
         } catch (error) {
-          console.error("❌ Error transcribiendo audio:", error);
-          continue;
+          console.error(`❌ Error procesando mensaje de ${msg.key.remoteJid}:`, error);
         }
       }
-
-      if (!text) continue;
-
-      // Reset decrypt error counter on successful message receipt
-      decryptErrorCount = 0;
-
-      console.log(`📩 Mensaje de ${msg.key.remoteJid}: ${text.substring(0, 80)}...`);
-      bus.emit("msg:received", msg.key.remoteJid, text.substring(0, 100));
-
-      try {
-        await onMessage(msg.key.remoteJid, text, imageBuffer);
-      } catch (error) {
-        console.error(`❌ Error procesando mensaje de ${msg.key.remoteJid}:`, error);
-      }
+    });
+  })();
+  const handled = task.catch((error: unknown) => {
+    if (stopped || generation !== attemptGeneration) return;
+    sock = null;
+    connectionState = "close";
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error("❌ No se pudo iniciar WhatsApp:", detail);
+    bus.emit("wa:status", "close", detail);
+    if (error instanceof VersionConfigurationError) {
+      stopped = true;
+    } else {
+      scheduleReconnect(onMessage);
     }
+  }).finally(() => {
+    if (startPromise === handled) startPromise = null;
   });
+  startPromise = handled;
+  return handled;
+}
+
+async function closeCurrentConnection(): Promise<void> {
+  stopped = true;
+  generation++;
+  cancelReconnect();
+  cancelStableTimer();
+  const socket = sock;
+  sock = null;
+  connectionState = "close";
+  if (socket) {
+    try { await socket.end(undefined); } catch {}
+  }
+  if (startPromise) {
+    try { await startPromise; } catch {}
+  }
+  await Promise.allSettled([...credentialWrites]);
+  bus.emit("wa:status", "close");
+}
+
+function runManual(operation: () => Promise<void>): Promise<void> {
+  const next = manualOperation.then(operation);
+  manualOperation = next.catch(() => {});
+  return next;
+}
+
+export function stopWhatsApp(): Promise<void> {
+  return runManual(closeCurrentConnection);
 }
 
 export async function sendMessage(jid: string, text: string): Promise<boolean> {
-  if (!sock) {
+  if (!sock || connectionState !== "open") {
     console.error("❌ WhatsApp no está conectado");
     return false;
   }
@@ -297,34 +438,31 @@ export async function sendMessage(jid: string, text: string): Promise<boolean> {
   }
 }
 
-export async function forceReconnect(): Promise<void> {
-  // Set flag BEFORE closing so connection.update handler ignores the close
-  isReconnecting = true;
-  if (sock) {
-    try { sock.end(undefined); } catch {}
-    sock = null;
-  }
-  if (currentOnMessage) {
-    await startWhatsApp(currentOnMessage);
-  }
+export function forceReconnect(): Promise<void> {
+  return runManual(async () => {
+    await closeCurrentConnection();
+    retryAttempt = 0;
+    versionRejections = 0;
+    cachedVersion = null;
+    stopped = false;
+    if (currentOnMessage) await startWhatsApp(currentOnMessage);
+  });
 }
 
-export async function forceNewQR(): Promise<void> {
-  isReconnecting = true;
-  if (sock) {
-    try { sock.end(undefined); } catch {}
-    sock = null;
-  }
-  try {
+export function forceNewQR(): Promise<void> {
+  return runManual(async () => {
+    await closeCurrentConnection();
     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-  } catch {}
-  if (currentOnMessage) {
-    await startWhatsApp(currentOnMessage);
-  }
+    retryAttempt = 0;
+    versionRejections = 0;
+    cachedVersion = null;
+    stopped = false;
+    if (currentOnMessage) await startWhatsApp(currentOnMessage);
+  });
 }
 
 export async function sendImage(jid: string, imageBuffer: Buffer, caption?: string): Promise<boolean> {
-  if (!sock) {
+  if (!sock || connectionState !== "open") {
     console.error("❌ WhatsApp no está conectado");
     return false;
   }

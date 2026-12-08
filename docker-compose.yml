@@ -14,7 +14,7 @@ services:
       - app
 
   app:
-    image: jimbe01/necrologia-bot:3.0.0
+    image: ${NECRO_IMAGE:-jimbe01/necrologia-bot:3.0.0}
     container_name: necrologia-bot
     restart: unless-stopped
     environment:
@@ -22,6 +22,7 @@ services:
       BACKEND_URL: ${BACKEND_URL:-}
       XAI_API_KEY: ${XAI_API_KEY}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+      WA_VERSION: ${WA_VERSION:-}
       AI_MODEL: ${AI_MODEL:-grok-4-1-fast}
       MAX_HISTORY: ${MAX_HISTORY:-30}
       AMC_USERNAME: ${AMC_USERNAME}

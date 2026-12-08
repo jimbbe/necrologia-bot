@@ -1,5 +1,5 @@
 import http from "http";
-import { startWhatsApp, setConnectionErrorCallback } from "./whatsapp.js";
+import { startWhatsApp, stopWhatsApp, setConnectionErrorCallback } from "./whatsapp.js";
 import { handleMessage, handleConnectionError } from "./handler.js";
 import { config } from "./config.js";
 import { loadWhitelist } from "./whitelist.js";
@@ -32,8 +32,13 @@ if (config.ADMIN_ENABLED) {
   adminServer = startAdminServer();
 }
 
+let shuttingDown = false;
+
 async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`\n🛑 Segnale ${signal} ricevuto — chiusura in corso...`);
+  try { await stopWhatsApp(); } catch {}
   try { await handleConnectionError(); } catch {}
   try { await closeBrowser(); } catch {}
   if (adminServer) {

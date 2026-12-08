@@ -13,3 +13,5 @@ Despliegue previo: aplicación 6e85c27 (3.0.3), digest sha256:02ff5b123a847913d5
 Depende del PR #1 y mantiene su base en fix/whatsapp-reconnect-20261206. No hacer merge automático. Todo ensayo continúa sin publicación real; audio y fotos fuera de aceptación.
 
 Detalles: docs/TEXT-EDIT-OBSERVABILITY-2026-12-08.md y docs/DIAGNOSIS-CREATION-2026-12-08.md.
+
+Aceptación 3.0.4 fallida por transporte: las sondas aportadas por el usuario muestran 36 reinicios, salidas Docker con código 1 y pérdida de la sesión entre #necro y el anuncio (no_session, sin llamada de IA). La pila corresponde a una recuperación de descifrado de Baileys 6.7.21 cuya tarea async no maneja el rechazo de una consulta de claves. No cambió esa dependencia ni la conexión en ec2808a. El health de 19 segundos fue insuficiente; no declarar estable esta candidata. Se agrega únicamente una sonda de lectura y el diagnóstico en docs/DIAGNOSIS-RESTART-2026-12-08.md; todavía no se aplica reparación de runtime ni nuevo despliegue. No habilitar publicaciones.

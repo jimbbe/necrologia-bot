@@ -48,3 +48,15 @@ El usuario publicó el commit de aplicación `16316304cd964be9d61afea6885bb324a0
 Imagen publicada: `jimbe01/necrologia-bot:3.0.5-16316304cd964be9d61afea6885bb324a031e96c`. Digest coincidente en manifest list, containerimage.digest y paso Record candidate digest: `sha256:74b2c1af4a1938e68cd183383b878ba7e6df57ed0f04896f99059e12979f3a20`.
 
 El script deploy-edit-preview.sh queda fijado a esa imagen y baseline ec2808a. Comprueba treinta muestras separadas por diez segundos, RestartCount=0 y StartedAt constante; las tres últimas además exigen waStatus=open. Si falla, captura inspect/logs privados antes del rollback. Al terminar informa resultados y códigos seguros de recuperación observados durante esa ventana. Los seis bloques Python se analizaron; fixture válido y ocho escenarios inseguros de preflight, más siete fallos de estabilidad rechazados. Bash -n remoto sigue siendo obligatorio antes de ejecutar: Bash local está restringido. SSH directo se reintentó y sigue bloqueado antes de autenticar; requiere ejecución del bloque preparado desde PowerShell del usuario. Aún no se ejecutó el despliegue al registrar esta sección.
+
+## Despliegue y estabilidad observada
+
+La salida completa de PowerShell aportada por el usuario confirma push operativo a 76abc2b y despliegue de la aplicación 16316304cd964be9d61afea6885bb324a031e96c. El digest descargado y ejecutado coincide con el verificado arriba. Bash remoto pasó bash -n; el agente no accedió directamente a SSH.
+
+- Respaldo privado: `/docker/necrologia-bot/repair-backups/20261208T225428Z-edit` (19:54:28 de Argentina). Preflight aprobado y tar consistente con SHA OK; se detuvo únicamente app. Auth y Compose original conservados.
+- Runtime PREVIEW_ONLY=true y DRY_RUN=true. Treinta muestras durante al menos 300 segundos sin cambio de contenedor/StartedAt ni incremento de reinicios, con RestartCount=0. Las tres últimas exigieron WhatsApp abierto. Health final: status=ok, waStatus=open, uptime=309.
+- WA observada: 2.3000.1057620564. Ningún código de desconexión reportado en la ventana. Una recuperación terminó en failed con serverCode=400 y el proceso siguió corriendo: el guard contuvo un rechazo real durante la observación.
+- 400 es el código del rechazo de esa recuperación; no demuestra que la cuenta o las credenciales estén dañadas ni que el mensaje se haya podido recuperar. No se afirma que desaparecieron los fallos de transporte. La evidencia sí acredita que ese fallo registrado no volvió a derribar el proceso durante esta ventana.
+- Recuperación preparada hacia 3.0.4 con datos/auth actuales y modos de prueba: `bash /docker/necrologia-bot/repair-backups/20261208T225428Z-edit/rollback.sh`. No se ejecutó rollback.
+
+Aceptación pendiente: conversación real, modificaciones pedidas, confirmación en PREVIEW y segunda sesión independiente. Cinco minutos de observación no certifican estabilidad indefinida, entrega de todo mensaje ni publicación real. No habilitar publicaciones todavía.

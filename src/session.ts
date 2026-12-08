@@ -67,6 +67,7 @@ export interface Session {
   data: NecrologioData | null;
   screenshotBuffer: Buffer | null;
   createdAt: number;
+  // Raw user turns for conversation recovery; not literal publication content.
   originalMessages: string[];
   originalData: NecrologioData | null;
   revision: number;

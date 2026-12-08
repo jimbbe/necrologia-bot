@@ -12,7 +12,7 @@ const stages = ["turn.received", "turn.started", "turn.route", "turn.end", "turn
 type Stage = typeof stages[number];
 interface Metrics {
   revision?: number; previewRevision?: number; nextRevision?: number; queueMs?: number; durationMs?: number;
-  inputChars?: number; sourceCount?: number; sourceChars?: number; hasImage?: boolean;
+  inputChars?: number; sourceCount?: number; sourceChars?: number; hasImage?: boolean; hasDraft?: boolean; mode?: string;
   previewOnly?: boolean; dryRun?: boolean; attempt?: number; inputTokens?: number; outputTokens?: number;
   totalTokens?: number; cachedTokens?: number; reasoningTokens?: number; operationCount?: number;
   operationIndex?: number; matchCount?: number; removedChars?: number; addedChars?: number;
@@ -21,6 +21,7 @@ interface Metrics {
   phase?: string; state?: string;
 }
 const labels: Record<string, ReadonlySet<string>> = {
+  mode: new Set(["create", "edit"]),
   action: new Set(["ask", "show", "draft", "edit"]),
   operation: new Set(["delete", "replace", "set", "move", "remove_surname"]),
   field: new Set(["tipologia", "cognome_defunto", "nome_defunto", "nome_visualizzato", "comune_nascita",
@@ -40,7 +41,7 @@ const labels: Record<string, ReadonlySet<string>> = {
 const numeric = new Set(["revision", "previewRevision", "nextRevision", "queueMs", "durationMs", "inputChars",
   "sourceCount", "sourceChars", "attempt", "inputTokens", "outputTokens", "totalTokens", "cachedTokens",
   "reasoningTokens", "operationCount", "operationIndex", "matchCount", "removedChars", "addedChars", "changedFields", "statusCode"]);
-const boolean = new Set(["hasImage", "previewOnly", "dryRun"]);
+const boolean = new Set(["hasImage", "hasDraft", "previewOnly", "dryRun"]);
 
 export function bindTraceSession(session: object): void {
   const current = context.getStore();

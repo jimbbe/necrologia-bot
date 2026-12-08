@@ -30,16 +30,16 @@ async function harness(replies) {
 const draft = data => ({ action: 'draft', data });
 const remove = () => ({ action: 'edit', operations: [{ op: 'delete', field: 'testo_chiusura', text: 'nulvi', before_context: 'lieve.' }] });
 
-test('real adapter repairs initial duplication and traces one complete preview/confirmation without content', async () => {
+test('adapter traces the complete conversational draft/preview/confirmation without content', async () => {
   const data = sample();
-  const h = await harness([draft({ ...data, testo_chiusura: data.testo_chiusura + '\nNulvi' })]);
+  const h = await harness([draft(data)]);
   await h.api.handleMessage('PRIVATE-JID', '#necro ' + original());
   assert.equal(h.calls.length, 1);
   assert.equal((h.sent[0].match(/Nulvi/g) || []).length, 1);
   assert.equal(h.session.getSession('PRIVATE-JID').data.testo_chiusura, data.testo_chiusura);
   await h.api.handleMessage('PRIVATE-JID', '#conferma');
   const first = h.logs.filter(log => log.traceId === h.logs[0].traceId);
-  for (const stage of ['turn.received', 'turn.started', 'ai.request', 'ai.response', 'draft.repaired', 'ai.validation', 'draft.validated', 'delivery', 'preview.ready', 'turn.end']) {
+  for (const stage of ['turn.received', 'turn.started', 'ai.request', 'ai.response', 'ai.validation', 'draft.validated', 'delivery', 'preview.ready', 'turn.end']) {
     assert.ok(first.some(log => log.stage === stage), stage);
   }
   assert.equal(new Set(h.logs.map(log => log.traceId)).size, 2);
@@ -64,41 +64,40 @@ for (const instruction of ['Togli nulvi sotto lieve', "Dopo la parola lieve. C'�
   });
 }
 
-test('bad set proposal is repaired once to a delete, then repeated duplicate request is visibly already satisfied', async () => {
+test('shortened field is accepted without requiring the user to dictate the remaining paragraph', async () => {
   const bad = { ...sample(), testo_chiusura: sample().testo_chiusura + '\nNulvi' };
-  const h = await harness([draft(sample()), { action: 'edit', operations: [{ op: 'set', field: 'testo_chiusura', before: bad.testo_chiusura, value: sample().testo_chiusura }] }, remove()]);
+  const h = await harness([draft(sample()), { action: 'edit', operations: [{ op: 'set', field: 'testo_chiusura', before: bad.testo_chiusura, value: sample().testo_chiusura }] }, { action: 'ask', text: 'Nulvi compare già una sola volta.' }]);
   await h.api.handleMessage('test', '#necro ' + original());
   h.session.updateDraft('test', bad);
-  await h.api.handleMessage('test', 'Togli nulvi sotto lieve');
-  assert.equal(h.calls.length, 3);
-  assert.ok(h.logs.some(log => log.stage === 'ai.validation' && log.reason === 'new_text_missing' && log.attempt === 1));
+  await h.api.handleMessage('test', 'Quello sotto lieve non ci va');
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.session.getSession('test').data.testo_chiusura, sample().testo_chiusura);
   const revision = h.session.getSession('test').revision;
   await h.api.handleMessage('test', 'Togli il doppio Nulvi');
   assert.equal(h.calls.length, 3);
   assert.equal(h.session.getSession('test').revision, revision);
-  assert.ok(h.sent.at(-1).includes('già soddisfatta'));
+  assert.ok(h.sent.at(-1).includes('già una sola volta'));
 });
 
-test('show or a no-op cannot silently stand in for a requested change', async () => {
-  for (const invalid of [{ action: 'show' }, { action: 'edit', operations: [{ op: 'replace', field: 'localita', before: 'Nulvi', after: 'Nulvi' }] }]) {
-    const h = await harness([draft(sample()), invalid, { action: 'ask', text: 'Quale passaggio vuoi togliere?' }]);
-    await h.api.handleMessage('test', '#necro ' + original());
-    const revision = h.session.getSession('test').revision;
-    await h.api.handleMessage('test', 'Togli Nulvi dal finale');
-    assert.equal(h.calls.length, 3);
-    assert.equal(h.session.getSession('test').revision, revision);
-    assert.ok(h.sent.at(-1).includes('Quale passaggio'));
-    assert.ok(!h.sent.at(-1).includes('ANTEPRIMA'));
-  }
-});
-
-test('unrecognized phrasing reaches intent interpretation while clear queries remain read-only', async () => {
-  const h = await harness([draft(sample()), { action: 'ask', text: 'Quale passaggio intendi?' }]);
+test('a technical no-op is repaired into an explanation without changing the draft', async () => {
+  const h = await harness([draft(sample()), { action: 'edit', operations: [{ op: 'replace', field: 'localita', before: 'Nulvi', after: 'Nulvi' }] }, { action: 'ask', text: 'Il testo è già così.' }]);
   await h.api.handleMessage('test', '#necro ' + original());
-  await h.api.handleMessage('test', 'Quel pezzo alla fine non va bene');
-  assert.equal(h.calls.length, 2);
-  for (const query of ['Dove è finito il testo?', 'Hai modificato il testo.', 'Ok']) await h.api.handleMessage('test', query);
-  assert.equal(h.calls.length, 2);
+  const revision = h.session.getSession('test').revision;
+  await h.api.handleMessage('test', 'Togli il doppio Nulvi');
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.session.getSession('test').revision, revision);
+  assert.ok(h.logs.some(log => log.reason === 'unchanged' && log.stage === 'ai.validation'));
+});
+
+test('all natural conversation reaches the model with current draft and edit mode', async () => {
+  const h = await harness([draft(sample()), ...Array.from({ length: 4 }, () => ({ action: 'ask', text: 'Ho conservato il paragrafo.' }))]);
+  await h.api.handleMessage('test', '#necro ' + original());
+  for (const message of ['Quel pezzo alla fine non va bene', 'Dove è finito il testo?', 'Hai modificato il testo.', 'Ok']) await h.api.handleMessage('test', message);
+  assert.equal(h.calls.length, 5);
+  assert.equal(h.session.getSession('test').revision, 1);
+  const context = JSON.parse(h.calls.at(-1)[0].messages[1].content);
+  assert.equal(context.mode, 'edit');
+  assert.equal(context.currentDraft.testo_chiusura, sample().testo_chiusura);
 });
 
 test('API errors are classified and raw SDK contents never reach telemetry', async () => {
@@ -127,4 +126,48 @@ test('concurrent turns retain distinct trace ids, the same session id, and block
   const blocked = h.logs.find(log => log.reason === 'stale_confirmation');
   assert.ok(blocked);
   assert.ok(!h.logs.some(log => log.traceId === blocked.traceId && log.stage === 'ai.request'));
+});
+
+test('progressive natural data, a declined question and header locality lead to a draft without literal-copy rejection', async () => {
+  const data = { ...sample(), nome_visualizzato: 'Prova Collaudo.', localita: 'Castelsardo' };
+  const h = await harness([
+    { action: 'ask', text: 'Come si chiamava e dove vuoi inserirlo?' },
+    { action: 'ask', text: 'Va bene, dimmi pure il testo.' },
+    draft(data),
+  ]);
+  await h.api.handleMessage('test', '#necro');
+  await h.api.handleMessage('test', 'Mi aiuti a preparare una partecipazione?');
+  await h.api.handleMessage('test', 'Nessuna delle due, ti mando il testo');
+  await h.api.handleMessage('test', 'Fai una partecipazione per Prova Collaudo Castelsardo\n\n' + data.testo_apertura + '\nProva Collaudo.\n' + data.testo_chiusura + '\nCastelsardo');
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.session.getSession('test').revision, 1);
+  assert.ok(!h.sent.at(-1).includes('Nessuna delle due'));
+  assert.equal(h.session.getSession('test').data.localita, 'Castelsardo');
+  assert.ok(h.logs.some(log => log.stage === 'ai.request' && log.mode === 'create' && log.hasDraft === false));
+});
+
+test('advice is not applied until accepted, and accepted model wording changes only the requested field', async () => {
+  const suggestion = 'Il gruppo ricorda Prova con affetto.';
+  const h = await harness([draft(sample()), { action: 'ask', text: 'Ti propongo: ' + suggestion },
+    { action: 'edit', operations: [{ op: 'set', field: 'testo_apertura', before: sample().testo_apertura, value: suggestion }] }]);
+  await h.api.handleMessage('test', '#necro ' + original());
+  await h.api.handleMessage('test', 'Che frase più affettuosa mi consigli?');
+  assert.equal(h.session.getSession('test').revision, 1);
+  await h.api.handleMessage('test', 'Sì, usa quella che hai proposto');
+  assert.equal(h.session.getSession('test').revision, 2);
+  assert.equal(h.session.getSession('test').data.testo_apertura, suggestion);
+  assert.equal(h.session.getSession('test').data.testo_chiusura, sample().testo_chiusura);
+  assert.equal(h.session.getSession('test').data.localita, 'Nulvi');
+  assert.ok(h.calls.at(-1)[0].messages.some(message => message.role === 'assistant' && message.content.includes(suggestion)));
+});
+
+test('two consecutive creations start with separate state and no previous assistant turns', async () => {
+  const h = await harness([draft(sample()), draft({ ...sample(), nome_visualizzato: 'Prova Collaudo.' })]);
+  await h.api.handleMessage('test', '#necro ' + original());
+  await h.api.handleMessage('test', '#conferma');
+  await h.api.handleMessage('test', '#necro ' + original());
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1][0].messages.some(message => message.role === 'assistant'), false);
+  assert.equal(JSON.parse(h.calls[1][0].messages[1].content).mode, 'create');
+  assert.equal(h.session.getSession('test').revision, 1);
 });

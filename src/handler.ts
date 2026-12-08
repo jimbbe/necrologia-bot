@@ -5,7 +5,7 @@ import {
   startSessionTimeout, clearSessionTimeout, setLastPublished, getLastPublished, setPhoto,
   getPhoto, getActiveSessionJids, type Session,
 } from "./session.js";
-import { applyEdits, isEditRequest, isReadOnlyRequest, prepareInitialDraft, requestAlreadySatisfied, visibleName } from "./draft.js";
+import { applyEdits, validateDraft, visibleName } from "./draft.js";
 import { FlowError, failureReason, type FailureReason } from "./errors.js";
 import { trace, withTrace, bindTraceSession } from "./telemetry.js";
 import { fillFormAndScreenshot, submitForm, PublicationUncertainError } from "./browser/form.js";
@@ -39,7 +39,6 @@ function editFailure(reason: FailureReason): string {
     ambiguous: "Il passaggio compare più volte. Indica le parole immediatamente prima o dopo quello da cambiare.",
     target_missing: "Non trovo quel passaggio nella bozza corrente. Indica il frammento da cambiare.",
     required_field: "La modifica toglierebbe un dato obbligatorio. Se vuoi eliminare un duplicato, indica la copia nel testo da togliere; la località deve restare.",
-    new_text_missing: "Per una sostituzione indica il nuovo testo. Per eliminare basta dire quale frammento togliere.",
     unchanged: "La modifica proposta non cambia il testo. Indica quale passaggio deve essere diverso.",
     intent_unresolved: "Non ho individuato una modifica applicabile. Quale frammento vuoi togliere o sostituire?",
     api_error: "Il servizio IA non risponde. Puoi ripetere la richiesta: il testo è conservato.",
@@ -230,7 +229,7 @@ async function handleMessageInternal(jid: string, text: string, imageBuffer?: Bu
     text = text.trim().slice("#necro".length).trim();
     if (!text) {
       resetTimeout(jid, session);
-      await sendMessage(jid, "Sessione aperta. Invia il testo esatto, anche in più messaggi. Lo conserverò senza riscriverlo. #cancella per chiudere.");
+      await sendMessage(jid, "Sessione aperta. Dimmi i dati o incolla il testo: puoi scrivermi tutto insieme o poco alla volta. Ti aiuto a completarlo. #cancella per chiudere.");
       return;
     }
   }
@@ -241,12 +240,6 @@ async function handleMessageInternal(jid: string, text: string, imageBuffer?: Bu
     trace("turn.route", { route: "preview" });
     if (session.data) await presentDraft(jid, session);
     else await sendMessage(jid, "Non c'è ancora una bozza completa: invia testo, nome e località.");
-    return;
-  }
-  if (!session.data && session.originalMessages.length && !isEditRequest(text)
-    && (/\?\s*$/.test(text) || /^(?:dove|che testo|qual[eè] testo|mostra(?:mi)?|fammi vedere)\b/iu.test(text.trim()))) {
-    await sendMessage(jid, "Originale conservato:\n\n" + session.originalMessages.join("\n\n")
-      + "\n\nLa bozza non è ancora completa. #riprova per rielaborare l'originale, oppure rispondi alla domanda sui dati mancanti.");
     return;
   }
   if (lower.startsWith("#") && !isNew && lower !== "#riprova") {
@@ -265,30 +258,8 @@ async function handleMessageInternal(jid: string, text: string, imageBuffer?: Bu
       return;
     }
   }
-  if (session.data && isReadOnlyRequest(text)) {
-    trace("turn.route", { route: "read_only", outcome: "unchanged" });
-    // Questions, complaints and "ok" do not authorize any write or publication.
-    const sent = await sendMessage(jid, generateTextPreview(session.data) + (session.state === "confirming"
-      ? instructions : "\n\nBozza conservata. Invia #anteprima per preparare la conferma."));
-    if (!sent) await sendMessage(jid, "Bozza conservata. Invia #anteprima per riprovare l'invio.");
-    return;
-  }
   const revision = session.revision;
   try {
-    if (session.data && requestAlreadySatisfied(session.data, text)) {
-      trace("edit.result", { outcome: "unchanged", reason: "unchanged", revision });
-      await sendMessage(jid, "Nessuna modifica necessaria: la richiesta è già soddisfatta nella bozza corrente.\n\n" + generateTextPreview(session.data) + instructions);
-      return;
-    }
-    const removal = /^(?:no[,.:!]?\s*)?(?:togli|rimuovi|elimina|leva|ometti)\s+(.+?)[.!]?$/iu.exec(text.trim());
-    if (session.data && removal && ["cognome", "il cognome", session.data.cognome_defunto.toLocaleLowerCase("it")]
-      .includes(removal[1].toLocaleLowerCase("it"))) {
-      trace("turn.route", { route: "local_surname" });
-      const updated = applyEdits(session.data, [{ op: "remove_surname" }], text);
-      updateDraft(jid, updated);
-      await presentDraft(jid, session);
-      return;
-    }
     const retry = lower === "#riprova";
     if (!session.data && !retry) {
       if (session.originalMessages.join("").length + text.length > 30000 || session.originalMessages.length >= 100) {
@@ -302,16 +273,15 @@ async function handleMessageInternal(jid: string, text: string, imageBuffer?: Bu
       { sources: session.originalMessages, draft: session.data, signal: session.controller.signal });
     if (!active(jid, session, revision)) { trace("turn.stale", { reason: "aborted", outcome: "ignored", revision }); return; }
     trace("turn.route", { action: response.action });
-    if (response.action === "ask") { trace("edit.result", { outcome: "clarification", revision }); await sendMessage(jid, (session.data ? "Bozza invariata.\n\n" : "") + response.text); return; }
+    if (response.action === "ask") { trace("edit.result", { outcome: "clarification", revision }); await sendMessage(jid, response.text); return; }
     if (response.action === "show") {
-      if (session.data && isEditRequest(text) && !requestAlreadySatisfied(session.data, text)) throw new FlowError("intent_unresolved", "La modifica non è stata interpretata.");
       trace("edit.result", { outcome: "unchanged", revision });
       await sendMessage(jid, session.data ? generateTextPreview(session.data) + instructions : "Invia il testo esatto da preparare.");
       return;
     }
     if (response.action === "draft") {
       if (session.data) throw new FlowError("full_redraft", "La riscrittura completa non è una modifica puntuale.");
-      updateDraft(jid, prepareInitialDraft(response.data, session.originalMessages));
+      updateDraft(jid, validateDraft(response.data));
       trace("draft.validated", { revision, nextRevision: session.revision, outcome: "ok" });
     } else {
       if (!session.data) throw new FlowError("invalid_operation", "Manca la bozza da modificare.");
@@ -324,7 +294,7 @@ async function handleMessageInternal(jid: string, text: string, imageBuffer?: Bu
     trace("turn.error", { reason, revision, outcome: "failed" });
     if (active(jid, session, revision)) await sendMessage(jid, session.data
       ? editFailure(reason)
-      : "Non ho potuto preparare una bozza fedele. L'originale è conservato: #riprova per rielaborarlo senza riscriverlo, oppure specifica i dati mancanti come nome: ..., cognome: ..., località: ... .");
+      : "Non ho potuto completare la bozza. La conversazione è conservata: invia #riprova per riprendere dai dati che mi hai già dato.");
   }
 }
 

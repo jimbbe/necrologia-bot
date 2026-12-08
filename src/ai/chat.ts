@@ -2,7 +2,7 @@ import OpenAI from "openai";
 import { config } from "../config.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import type { NecrologioData } from "../session.js";
-import { validateDraft, prepareInitialDraft, applyEdits, isEditRequest, requestAlreadySatisfied, type DraftEdit } from "../draft.js";
+import { validateDraft, applyEdits, type DraftEdit } from "../draft.js";
 import { getSystemPrompt } from "./prompt.js";
 import { FlowError } from "../errors.js";
 import { trace } from "../telemetry.js";
@@ -41,18 +41,19 @@ export function parseAiResponse(reply: string): AiResponse {
 }
 
 export async function chat(jid: string, message: string, context: ChatContext): Promise<AiResponse> {
+  const mode = context.draft ? "edit" : "create";
   const turns = [...(history.get(jid) || []), { role: "user" as const, content: message }]
     .slice(-Math.max(2, config.MAX_HISTORY));
   const messages: ChatCompletionMessageParam[] = [
     { role: "system", content: getSystemPrompt() },
-    { role: "user", content: JSON.stringify({ originalMessages: context.sources, currentDraft: context.draft }) },
+    { role: "user", content: JSON.stringify({ mode, receivedMessages: context.sources, currentDraft: context.draft }) },
     ...turns,
   ];
   // A single bounded repair for malformed/incomplete output. Both responses use the same validator.
   for (let attempt = 0; attempt < 2; attempt++) {
     context.signal.throwIfAborted();
     const started = Date.now();
-    trace("ai.request", { attempt: attempt + 1, model: config.AI_MODEL, sourceCount: context.sources.length,
+    trace("ai.request", { mode, hasDraft: !!context.draft, attempt: attempt + 1, model: config.AI_MODEL, sourceCount: context.sources.length,
       sourceChars: context.sources.reduce((count, source) => count + source.length, 0) });
     let response;
     try {
@@ -74,24 +75,24 @@ export async function chat(jid: string, message: string, context: ChatContext): 
       const result = parseAiResponse(reply);
       if (result.action === "draft") {
         if (context.draft) throw new FlowError("full_redraft", "Usa operazioni puntuali, non una nuova bozza.");
-        result.data = prepareInitialDraft(result.data, context.sources);
+        result.data = validateDraft(result.data);
       }
       if (result.action === "edit") {
         if (!context.draft) throw new FlowError("invalid_operation", "Manca la bozza da modificare.");
         applyEdits(context.draft, result.operations, message, "proposal");
       }
-      if (result.action === "show" && context.draft && isEditRequest(message) && !requestAlreadySatisfied(context.draft, message)) {
-        throw new FlowError("intent_unresolved", "È stata richiesta una modifica: usa edit oppure ask, non show.");
-      }
-      trace("ai.validation", { attempt: attempt + 1, action: result.action, outcome: "ok", durationMs: Date.now() - validationStarted });
+      if (result.action === "show" && !context.draft) throw new FlowError("invalid_operation", "Non esiste ancora una bozza da mostrare.");
+      trace("ai.validation", { mode, hasDraft: !!context.draft, attempt: attempt + 1, action: result.action, outcome: "ok", durationMs: Date.now() - validationStarted });
       history.set(jid, [...turns, { role: "assistant" as const, content: reply }].slice(-Math.max(2, config.MAX_HISTORY)));
       return result;
     } catch (error) {
       const reason = error instanceof FlowError ? error.reason : "invalid_response";
-      trace("ai.validation", { attempt: attempt + 1, outcome: "failed", reason, durationMs: Date.now() - validationStarted });
+      trace("ai.validation", { mode, hasDraft: !!context.draft, attempt: attempt + 1, outcome: "failed", reason, durationMs: Date.now() - validationStarted });
       if (attempt) throw new FlowError(reason, "Non ho potuto interpretare la modifica. La bozza precedente è conservata.");
       messages.push({ role: "assistant", content: reply }, { role: "user", content:
-        `Proposta non valida (${reason}). Per eliminare usa delete del frammento corrente; conserva la località obbligatoria. Se il target è ambiguo chiedi quale; se manca il nuovo testo per una sostituzione chiedilo. Non restituire operazioni senza effetto. Non riusare la stessa apparizione originale in più campi. Se non puoi applicare la modifica usa ask. Rispondi con il contratto JSON, senza riscrivere il testo.` });
+        `Formato o operazione non validi (${reason}). Modalità ${mode}. ${context.draft
+          ? "La bozza corrente è nei dati: correggi solo l'operazione richiesta, oppure rispondi naturalmente per chiarire."
+          : "Non esiste ancora una bozza: prepara l'annuncio dai dati della conversazione; se manca un dato chiedi quello, non chiedere quale modifica fare."} Non cambiare dati non richiesti. Rispondi con il contratto JSON.` });
     }
   }
   throw new Error("Risposta non valida.");

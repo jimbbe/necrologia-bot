@@ -44,8 +44,9 @@ test('first complete text goes straight to one canonical preview and explicit fi
   assert.equal(h.session.getSession('test'), undefined);
   assert.ok(h.sent.at(-1).includes('[PREVIEW] PROVA:'));
 });
-test('questions, complaints and ok preserve data and never ask AI to rewrite', async () => {
-  const h = await harness();
+test('questions, complaints and ok reach the conversational model and do not force an edit', async () => {
+  let turns = 0;
+  const h = await harness({ chat: async () => turns++ ? { action: 'ask', text: 'Il paragrafo è conservato.' } : { action: 'draft', data: sample() } });
   await start(h);
   const session = h.session.getSession('test');
   const before = JSON.stringify(session.data);
@@ -53,39 +54,34 @@ test('questions, complaints and ok preserve data and never ask AI to rewrite', a
   for (const message of ['Dove è finito il paragrafo?', 'Hai modificato di nuovo il testo.', 'Ok']) await h.api.handleMessage('test', message);
   assert.equal(JSON.stringify(session.data), before);
   assert.equal(session.revision, revision);
-  assert.equal(h.calls, 1);
+  assert.equal(h.calls, 4);
   assert.equal(session.state, 'confirming');
   assert.equal(h.submits, 0);
 });
-test('surname removal uses code, keeps all paragraphs and does not reappear in completion', async () => {
+test('AI-interpreted surname removal keeps all paragraphs and administrative identity', async () => {
   const data = { ...sample(), nome_visualizzato: 'Prova Collaudo' };
-  const h = await harness({ chat: async () => ({ action: 'draft', data }) });
+  let turns = 0;
+  const h = await harness({ chat: async () => turns++ ? { action: 'edit', operations: [{ op: 'remove_surname' }] } : { action: 'draft', data } });
   await h.api.handleMessage('test', '#necro ' + original(data));
   await h.api.handleMessage('test', 'Togli Collaudo');
   const session = h.session.getSession('test');
   assert.equal(session.data.nome_visualizzato, 'Prova');
   assert.equal(session.data.cognome_defunto, 'Collaudo');
   assert.equal(session.data.testo_chiusura, data.testo_chiusura);
-  assert.equal(h.calls, 1);
+  assert.equal(h.calls, 2);
   await h.api.handleMessage('test', '#conferma');
   assert.ok(!h.sent.at(-1).includes('Collaudo'));
 });
-test('an omitted paragraph from AI is refused while the original remains available', async () => {
-  const h = await harness({ chat: async () => ({ action: 'draft', data: { ...sample(), testo_chiusura: '' } }) });
-  await start(h);
-  assert.equal(h.session.getSession('test').data, null);
-  assert.equal(h.session.getSession('test').originalMessages[0], original());
-  assert.equal(h.session.getSession('test').state, 'collecting');
-  assert.ok(!h.sent.some(s => s.includes('ANTEPRIMA')));
-});
-test('asking about an incomplete draft does not add the question to the original text', async () => {
-  const h = await harness({ chat: async () => ({ action: 'ask', text: 'Qual è la località?' }) });
+test('conversation about an incomplete draft is answered naturally without rendering all messages as announcement', async () => {
+  const h = await harness({ chat: async () => ({ action: 'ask', text: 'Ho conservato il testo; manca la località.' }) });
   await start(h);
   await h.api.handleMessage('test', 'Dove è il testo originale?');
-  assert.equal(h.calls, 1);
-  assert.equal(h.session.getSession('test').originalMessages.length, 1);
-  assert.ok(h.sent.at(-1).includes(original()));
+  assert.equal(h.calls, 2);
+  assert.equal(h.session.getSession('test').data, null);
+  assert.ok(h.sent.at(-1).includes('manca la località'));
+  assert.ok(!h.sent.at(-1).includes('ANTEPRIMA'));
 });
+
 test('a full redraft after an edit is rejected and the previous draft remains confirmable', async () => {
   let n = 0;
   const h = await harness({ chat: async () => ({ action: 'draft', data: n++ ? { ...sample(), testo_chiusura: 'Inventato' } : sample() }) });

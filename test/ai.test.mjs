@@ -38,12 +38,19 @@ test('a validation retry parses the second JSON instead of leaking an internal p
   assert.equal(h.calls.length, 2);
   assert.equal(result.action, 'draft');
 });
-test('a missing original paragraph triggers one bounded repair before acceptance', async () => {
-  const h = await harness([response({ ...sample(), testo_chiusura: '' }), response(sample())]);
-  const result = await h.api.chat('test', original(), context());
-  assert.equal(h.calls.length, 2);
-  assert.equal(result.data.testo_chiusura, sample().testo_chiusura);
+test('natural metadata and an instruction containing a locality are accepted without source-line copying', async () => {
+  const data = { ...sample(), nome_visualizzato: 'Prova Collaudo.' };
+  const sources = ['Fai una partecipazione per Prova Collaudo Castelsardo', 'Il nome da mostrare è Prova Collaudo.', 'La località è Nulvi'];
+  const h = await harness([response(data)]);
+  const result = await h.api.chat('test', sources.join('\n'), { ...context(), sources });
+  assert.equal(result.action, 'draft');
+  assert.equal(h.calls.length, 1);
+  const supplied = JSON.parse(h.calls[0][0].messages[1].content);
+  assert.equal(supplied.mode, 'create');
+  assert.equal(supplied.currentDraft, null);
+  assert.deepEqual(supplied.receivedMessages, sources);
 });
+
 test('two invalid responses fail safely and plain text/internal tags are never forwarded', async () => {
   const h = await harness(['[NECROLOGIO_COMPLETO]{invalid}', response({ ...sample(), nome_visualizzato: null })]);
   await assert.rejects(h.api.chat('test', original(), context()));

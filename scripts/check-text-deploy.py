@@ -18,7 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-source = Path(__file__).with_name("deploy-text-preview.sh").read_text(encoding="utf-8")
+script = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("deploy-text-preview.sh")
+source = script.read_text(encoding="utf-8")
 blocks = re.findall(r"<<'PY'\n(.*?)\nPY", source, re.S)
 assert len(blocks) == 5
 for block in blocks:

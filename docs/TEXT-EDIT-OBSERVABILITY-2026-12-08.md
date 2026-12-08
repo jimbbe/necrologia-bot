@@ -75,3 +75,28 @@ Tras verificar imagen y ambos flags en la VPS:
 Publicar únicamente la rama del PR #2, comprobar CI e imagen por commit y registrar digest antes de preparar el reemplazo. No reutilizar deploy-text-preview.sh para esta versión: sigue fijado a la candidata anterior. Mantener Compose real y Caddy; detener solo app para respaldo consistente; nunca dos clientes con la misma auth; mantener PREVIEW_ONLY=true y DRY_RUN=true. El nuevo respaldo y rollback deben recuperar cffd973 con datos actuales, sin borrar/restaurar auth.
 
 En esta revisión SSH del agente continúa bloqueado y gh api devolvió rate limit 403. Lectura por git ls-remote y conector disponible: main remoto sigue fb12b633 y la rama UX estaba en ede6be6, PR #2 abierto en borrador sin merge al inspeccionarlo. No se confunde lectura con autorización de escritura. Los resultados de publicación, CI e imagen deben añadirse al completar esas operaciones.
+
+## Preparación operativa y bloqueo de publicación
+
+Implementación de aplicación: `6e85c270f330959e7a8c0b27c33d87f299c29702`. Build aprobado y suite completa de 88 pruebas aprobada; git diff --check sin errores. Ninguna dependencia cambió: el lockfile solo actualiza las dos versiones del proyecto a 3.0.3.
+
+El intento de push falló porque el sandbox impide iniciar el shell MSYS usado por el helper de credenciales de GitHub CLI (NtCreateDirectoryObject 0xC0000022); no se pudo leer usuario sin interacción. El conector también rechazó actualizar el PR con 403 Resource not accessible by integration. No se extrajeron tokens, no se cambiaron credenciales ni se solicitó acceso amplio. Se dejó al usuario un bloque concreto para hacer push de la rama y actualizar el PR desde su PowerShell. El PR remoto no contiene todavía esta implementación al redactar este registro.
+
+`scripts/deploy-edit-preview.sh` prepara el reemplazo de cffd973, conservando los controles y respaldo del script anterior. Está fijado sin parámetros al digest OCI y SHA de aplicación verificados juntos en CI; comprueba la label de la imagen antes de detener. Los cambios operativos posteriores no alteran el árbol src de la imagen candidata.
+
+El script no resuelve tags mutables ni hace publicaciones. Guarda la configuración real, verifica modos, montajes, redes, hash Compose y exclusividad de datos; detiene solo app, verifica el tar y SHA256 y crea recuperación de cffd973 con datos actuales y ambos flags. Respaldo nuevo bajo `repair-backups/FECHA-edit`, imagen anterior con tag `rollback-edit-FECHA`. El directorio concreto y los IDs solo existirán tras ejecutarlo. No borrar/restaurar auth ni reemplazar Compose/Caddy.
+
+Comprobación local del script: cinco bloques Python parseados y preflight con fixture válido más ocho casos inseguros rechazados (`python scripts/check-text-deploy.py scripts/deploy-edit-preview.sh`). No se invocó Docker ni SSH en esa comprobación. La sintaxis Bash no se pudo validar localmente por el bloqueo MSYS; el procedimiento remoto debe ejecutar bash -n antes de bash. El script preparado no se ejecutó.
+
+## Publicación y CI comprobadas
+
+El usuario publicó 6e85c27 y actualizó el PR #2. El conector y git ls-remote confirmaron ese head; PR abierto en borrador y sin merge, base 252ad98, main remoto fb12b633. Los bloqueos de escritura del agente descritos arriba continúan; la publicación la realizó el usuario con su PowerShell.
+
+- Push: https://github.com/jimbbe/necrologia-bot/actions/runs/48120459952 . Verify 147669302608 y publish 147669618727 aprobados.
+- PR: https://github.com/jimbbe/necrologia-bot/actions/runs/48120468272 . Verify 147669335293 aprobado; publish omitido, como corresponde a pull_request.
+- Logs de verify: Node 20.20.2, npm ci completo, 88 pruebas / 88 aprobadas / 0 fallos y build aprobado. Persisten las 24 vulnerabilidades conocidas (1 low, 4 moderate, 16 high, 3 critical); no se ejecutó audit fix ni se actualizaron dependencias.
+- Tag publicado: `jimbe01/necrologia-bot:3.0.3-6e85c270f330959e7a8c0b27c33d87f299c29702`.
+- Digest del índice OCI: `sha256:02ff5b123a847913d53e6e8a6fb2492bd25a0c973cf0347c9a1c354f66e330bd`. Coincide en exporting manifest list, containerimage.digest y el paso Record candidate digest del job. No se confundió con el digest del manifiesto de plataforma ni del config.
+- Pendientes: publicar la preparación operativa en el mismo PR, ejecutar el despliegue fijado y registrar respaldo, flags, health, recuperación y aceptación por WhatsApp. No se activaron publicaciones reales ni se cambió el modelo.
+
+En los eventos edit.result, phase=proposal corresponde a una simulación de validación: no significa que haya cambiado la sesión. La fase apply y el paso de revision a nextRevision acreditan el cambio; preview.ready acredita que la vista fue entregada y quedó confirmable. Los logs sin contenido no sustituyen la comparación visual del usuario con su texto original.

@@ -100,3 +100,17 @@ El usuario publicó 6e85c27 y actualizó el PR #2. El conector y git ls-remote c
 - Pendientes: publicar la preparación operativa en el mismo PR, ejecutar el despliegue fijado y registrar respaldo, flags, health, recuperación y aceptación por WhatsApp. No se activaron publicaciones reales ni se cambió el modelo.
 
 En los eventos edit.result, phase=proposal corresponde a una simulación de validación: no significa que haya cambiado la sesión. La fase apply y el paso de revision a nextRevision acreditan el cambio; preview.ready acredita que la vista fue entregada y quedó confirmable. Los logs sin contenido no sustituyen la comparación visual del usuario con su texto original.
+
+## Despliegue ejecutado — 8 de diciembre de 2026
+
+La salida de PowerShell aportada por el usuario confirma que publicó bdaca8a en la rama del PR #2, actualizó el PR y ejecutó deploy-edit-preview.sh. El agente no tuvo acceso SSH directo; la evidencia de runtime es esa salida del procedimiento, no una inspección independiente posterior.
+
+- Respaldo y evidencias privados: `/docker/necrologia-bot/repair-backups/20261208T174931Z-edit` (inicio 14:49:31 de Argentina). No compartir los archivos privados.
+- Aprobaron las comprobaciones de imagen anterior, configuración Compose efectiva, modos de prueba, montajes, redes y acceso exclusivo a datos. El procedimiento ejecutó bash -n antes de bash y pudo continuar.
+- Descarga por digest confirmada: `sha256:02ff5b123a847913d53e6e8a6fb2492bd25a0c973cf0347c9a1c354f66e330bd`; revisión de aplicación `6e85c270f330959e7a8c0b27c33d87f299c29702`.
+- Se detuvo únicamente app para el respaldo consistente. data.tar.gz aprobó el índice y la comprobación SHA256 devolvió OK antes de arrancar.
+- Runtime verificado por el script: PREVIEW_ONLY=true y DRY_RUN=true. Health con uptime 19 segundos: status=ok y waStatus=open. Versión WA `2.3000.1057620564`; no se observaron códigos de desconexión en esa ventana. Esto acredita el arranque/conexión, no la aceptación de las ediciones.
+- Compose original y autenticación conservados; no se cambió el modelo. No se activaron publicaciones reales.
+- Recuperación: `bash /docker/necrologia-bot/repair-backups/20261208T174931Z-edit/rollback.sh`. Recupera cffd973 conservando datos actuales y ambos modos de prueba, sin restaurar/borrar auth. Tag anterior preparado por el script: `jimbe01/necrologia-bot:rollback-edit-20261208T174931Z`. Los IDs y las configuraciones completos permanecen en los archivos privados; no fueron incluidos en la salida compartida.
+- Pendiente: aceptación del usuario por texto con el modelo real y extracto filtrado de las nuevas trazas. No se declara solucionada la fricción solo por HTTP 200 o waStatus=open.
+- El conector confirma el PR #2 abierto en borrador, sin merge, head bdaca8a. CI de ese head operativo aprobada: https://github.com/jimbbe/necrologia-bot/actions/runs/48122877664 . La imagen ejecutada sigue siendo 6e85c27; bdaca8a no cambia src ni dependencias.

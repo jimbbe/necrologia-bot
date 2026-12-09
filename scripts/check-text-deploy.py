@@ -119,4 +119,20 @@ if len(blocks) == 6:
     except AssertionError: pass
     else: raise AssertionError("Disconnected WhatsApp accepted")
     print("Stability guard: valid fixture accepted; 7 unsafe fixtures rejected.")
+if "Connection stages observed:" in blocks[-1]:
+    with tempfile.TemporaryDirectory(prefix="necro-summary-") as directory:
+        log = Path(directory) / "candidate.log"
+        log.write_text('\n'.join([
+            "PRIVATE_MESSAGE SECRET_FIXTURE",
+            json.dumps({"event": "wa.connection", "schema": 1, "stage": "closed", "code": 500, "auth": "SECRET_FIXTURE"}),
+            json.dumps({"event": "wa.connection", "schema": 1, "stage": "PRIVATE_STAGE", "code": "PRIVATE_CODE"}),
+            json.dumps({"event": "wa.retry", "schema": 1, "stage": "end", "outcome": "failed", "serverCode": 400, "message": "PRIVATE_MESSAGE"}),
+        ]), encoding="utf-8")
+        output = StringIO()
+        with patch.object(sys, "argv", ["summary", str(log)]), redirect_stdout(output):
+            exec(compile(blocks[-1], "deploy-summary", "exec"), {})
+        text = output.getvalue()
+        assert "PRIVATE" not in text and "SECRET_FIXTURE" not in text
+        assert '"closed": 1' in text and '"500": 1' in text and '"400": 1' in text
+    print("Deployment summary: connection/recovery codes retained; raw log fields omitted.")
 print(f"Deployment guards: {len(blocks)} Python blocks parsed; valid fixture accepted; 8 unsafe fixtures rejected. No external calls.")

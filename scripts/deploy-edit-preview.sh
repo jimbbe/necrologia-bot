@@ -4,11 +4,11 @@ set -Eeuo pipefail
 umask 077
 app_dir=/docker/necrologia-bot
 container=necrologia-bot
-previous_ref=jimbe01/necrologia-bot@sha256:7d309c1db62d81d896c2c1953733e15abff0b663bd8a412aad9e41301d10b907
-previous_revision=ec2808a728659ccbc9d3fc43034a670d93b00917
-# Immutable candidate verified in CI run 48138608012 (build and production patch).
-revision=16316304cd964be9d61afea6885bb324a031e96c
-candidate=jimbe01/necrologia-bot@sha256:74b2c1af4a1938e68cd183383b878ba7e6df57ed0f04896f99059e12979f3a20
+previous_ref=jimbe01/necrologia-bot@sha256:74b2c1af4a1938e68cd183383b878ba7e6df57ed0f04896f99059e12979f3a20
+previous_revision=16316304cd964be9d61afea6885bb324a031e96c
+# Immutable candidate verified in push CI 48309917433 and PR retry 48309926064.
+revision=7460f1b22459c0d5daaad9b18fbd64fc1b88b0f0
+candidate=jimbe01/necrologia-bot@sha256:829d2037d13c2301b8f80fa729f7185b681c418dab6ef2a638deade587ad5718
 [[ "$revision" =~ ^[0-9a-f]{40}$ && "$candidate" =~ ^jimbe01/necrologia-bot@sha256:[0-9a-f]{64}$ ]] || { echo 'Candidate is not verified and pinned; bot was not changed.'; exit 1; }
 
 [[ $(id -u) == 0 ]] || { echo 'Run as root on the VPS.'; exit 1; }
@@ -225,13 +225,23 @@ from collections import Counter
 log = open(sys.argv[1], errors='replace').read()
 print('WA versions observed:', ', '.join(re.findall(r'Usando WA version: ([0-9.]+)', log)) or 'not yet reported')
 print('Disconnect codes observed:', ', '.join(re.findall(r'Conexi.n cerrada \(c.digo: ([0-9]+)', log)) or 'none')
-outcomes, server_codes = Counter(), Counter()
+outcomes, server_codes, connection_stages, close_codes = Counter(), Counter(), Counter(), Counter()
 for line in log.splitlines():
     try:
         item = json.loads(line)
     except ValueError:
         continue
-    if not isinstance(item, dict) or item.get('event') != 'wa.retry' or item.get('schema') != 1 or item.get('stage') != 'end':
+    if not isinstance(item, dict) or item.get('schema') != 1:
+        continue
+    if item.get('event') == 'wa.connection':
+        if item.get('stage') in ('connecting', 'closed', 'retry_scheduled', 'open', 'stopped', 'manual_reconnect',
+                                  'manual_new_qr', 'credentials_saved', 'credentials_failed'):
+            connection_stages[item['stage']] += 1
+        code = item.get('code')
+        if item.get('stage') == 'closed' and type(code) is int and 0 <= code <= 99999:
+            close_codes[str(code)] += 1
+        continue
+    if item.get('event') != 'wa.retry' or item.get('stage') != 'end':
         continue
     if item.get('outcome') in ('failed', 'limit', 'request_completed', 'skipped_closed', 'skipped_unavailable'):
         outcomes[item['outcome']] += 1
@@ -240,8 +250,10 @@ for line in log.splitlines():
         server_codes[str(code)] += 1
 print('Recovery outcomes observed:', json.dumps(dict(outcomes), sort_keys=True))
 print('Recovery server codes observed:', json.dumps(dict(server_codes), sort_keys=True))
+print('Connection stages observed:', json.dumps(dict(connection_stages), sort_keys=True))
+print('Connection close codes observed:', json.dumps(dict(close_codes), sort_keys=True))
 PY
 stopped=0
 trap - ERR
 printf 'Candidate: %s\nRevision: %s\nRecovery: bash %s/rollback.sh\n' "$candidate" "$revision" "$backup"
-echo 'Recovery guard preview passed five minutes without process restarts. Authentication and original Compose were preserved. WhatsApp conversational acceptance is still required.'
+echo 'Reconnect preview passed five minutes without process restarts. Authentication and original Compose were preserved. Extended connection and conversational acceptance are still required.'

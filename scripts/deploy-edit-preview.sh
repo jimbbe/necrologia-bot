@@ -4,11 +4,11 @@ set -Eeuo pipefail
 umask 077
 app_dir=/docker/necrologia-bot
 container=necrologia-bot
-previous_ref=jimbe01/necrologia-bot@sha256:74b2c1af4a1938e68cd183383b878ba7e6df57ed0f04896f99059e12979f3a20
-previous_revision=16316304cd964be9d61afea6885bb324a031e96c
-# Immutable candidate verified in push CI 48309917433 and PR retry 48309926064.
-revision=7460f1b22459c0d5daaad9b18fbd64fc1b88b0f0
-candidate=jimbe01/necrologia-bot@sha256:829d2037d13c2301b8f80fa729f7185b681c418dab6ef2a638deade587ad5718
+previous_ref=jimbe01/necrologia-bot@sha256:829d2037d13c2301b8f80fa729f7185b681c418dab6ef2a638deade587ad5718
+previous_revision=7460f1b22459c0d5daaad9b18fbd64fc1b88b0f0
+# Immutable photo candidate verified in push CI 48320895985 and PR CI 48320907680.
+revision=a4b44f735233046f238fd8995742c6f31c639b30
+candidate=jimbe01/necrologia-bot@sha256:d2a458c5678f752e166a76e2f109340e2c19d565dcc16cb8d06d4450a2e3fac7
 [[ "$revision" =~ ^[0-9a-f]{40}$ && "$candidate" =~ ^jimbe01/necrologia-bot@sha256:[0-9a-f]{64}$ ]] || { echo 'Candidate is not verified and pinned; bot was not changed.'; exit 1; }
 
 [[ $(id -u) == 0 ]] || { echo 'Run as root on the VPS.'; exit 1; }
@@ -178,7 +178,7 @@ tar -tzf "$backup/data.tar.gz" > /dev/null
 sha256sum "$backup/data.tar.gz" > "$backup/data.tar.gz.sha256"
 sha256sum -c "$backup/data.tar.gz.sha256"
 [[ $(docker inspect "$container" --format '{{.State.Running}}') == false ]]
-echo 'Backup verified. Starting the edit/telemetry candidate with both test flags enabled.'
+echo 'Backup verified. Starting the photo/dialogue candidate with both test flags enabled.'
 "${compose[@]}" -f "$backup/preview.override.yml" up -d --no-deps --pull never app > "$backup/start.log" 2>&1
 docker inspect "$container" > "$backup/container.candidate.json"
 python3 - "$backup/container.candidate.json" "$candidate" "$candidate_id" <<'PY'
@@ -256,4 +256,4 @@ PY
 stopped=0
 trap - ERR
 printf 'Candidate: %s\nRevision: %s\nRecovery: bash %s/rollback.sh\n' "$candidate" "$revision" "$backup"
-echo 'Reconnect preview passed five minutes without process restarts. Authentication and original Compose were preserved. Extended connection and conversational acceptance are still required.'
+echo 'Photo/dialogue preview passed five minutes without process restarts. Authentication and original Compose were preserved. WhatsApp photo and conversational acceptance are still required.'

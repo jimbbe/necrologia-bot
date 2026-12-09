@@ -1,426 +1,350 @@
-import { sendMessage, sendImage } from "./whatsapp.js";
+import { sendMessage as sendText, sendImage as sendPhoto } from "./whatsapp.js";
 import { chat, clearChatHistory } from "./ai/chat.js";
 import {
-  getSession,
-  hasSession,
-  startSession,
-  setConfirming,
-  deleteSession,
-  startSessionTimeout,
-  setLastPublished,
-  getLastPublished,
-  setPhoto,
-  getPhoto,
-  getActiveSessionJids,
+  getSession, hasSession, startSession, setConfirming, updateDraft, deleteSession,
+  startSessionTimeout, clearSessionTimeout, setLastPublished, getLastPublished, setPhoto,
+  getPhoto, getActiveSessionJids, type Session,
 } from "./session.js";
-import type { NecrologioData } from "./session.js";
-import { fillFormAndScreenshot, submitForm } from "./browser/form.js";
+import { applyEdits, validateDraft, visibleName } from "./draft.js";
+import { FlowError, failureReason, type FailureReason } from "./errors.js";
+import { trace, withTrace, bindTraceSession } from "./telemetry.js";
+import { fillFormAndScreenshot, submitForm, PublicationUncertainError } from "./browser/form.js";
 import { cancelNecrologio } from "./browser/cancel.js";
 import { closeBrowser } from "./browser/helpers.js";
 import { generateTextPreview } from "./preview.js";
 import { config } from "./config.js";
 import { bus } from "./events.js";
 
-const TAG_NECRO = "#necro";
-const TAG_CANCELLA = "#cancella";
-const TAG_CONFERMA = "#conferma";
-const TAG_RIFIUTA = "#rifiuta";
-const TAG_ELIMINA = "#elimina";
-
-// Track if browser is busy (singleton: one confirming at a time)
-let browserBusyJid: string | null = null;
-
-// Per-JID message processing lock to prevent concurrent handling
+let browserOwner: { jid: string; session: Session } | null = null;
+let deleting = false;
 const processingLock = new Map<string, Promise<void>>();
+const active = (jid: string, session: Session, revision = session.revision) =>
+  getSession(jid) === session && !session.controller.signal.aborted && session.revision === revision;
+const instructions = "\n\nControlla questa bozza: #conferma per confermare, oppure scrivi una modifica precisa. #rifiuta per scartare.";
 
-// Restart the form fill flow from scratch when user requests a change while in confirming state.
-// Clears chat history so the AI works from verified data, not hallucinated updates.
-async function restartWithChange(jid: string, currentData: NecrologioData, changeRequest: string): Promise<void> {
-  if (browserBusyJid === jid) {
-    await closeBrowser();
-    browserBusyJid = null;
+async function sendMessage(jid: string, text: string): Promise<boolean> {
+  const started = Date.now();
+  try {
+    const sent = await sendText(jid, text);
+    trace("delivery", { durationMs: Date.now() - started, outcome: sent ? "ok" : "failed", ...(sent ? {} : { reason: "delivery_failed" }) });
+    return sent;
+  } catch (error) {
+    trace("delivery", { durationMs: Date.now() - started, outcome: "failed", reason: "delivery_failed" });
+    throw error;
+  }
+}
+
+function editFailure(reason: FailureReason): string {
+  const messages: Partial<Record<FailureReason, string>> = {
+    ambiguous: "Il passaggio compare più volte. Indica le parole immediatamente prima o dopo quello da cambiare.",
+    target_missing: "Non trovo quel passaggio nella bozza corrente. Indica il frammento da cambiare.",
+    required_field: "La modifica toglierebbe un dato obbligatorio. Se vuoi eliminare un duplicato, indica la copia nel testo da togliere; la località deve restare.",
+    unchanged: "La modifica proposta non cambia il testo. Indica quale passaggio deve essere diverso.",
+    intent_unresolved: "Non ho individuato una modifica applicabile. Quale frammento vuoi togliere o sostituire?",
+    api_error: "Il servizio IA non risponde. Puoi ripetere la richiesta: il testo è conservato.",
+  };
+  return "Bozza invariata. " + (messages[reason] || "Non ho potuto applicare la modifica. Indica quale passaggio vuoi cambiare; non serve riscrivere tutto.");
+}
+
+async function releaseBrowser(session: Session): Promise<void> {
+  if (browserOwner?.session !== session) return;
+  await closeBrowser();
+  if (browserOwner?.session === session) {
+    browserOwner = null;
     bus.emit("browser:busy", null);
   }
-  clearChatHistory(jid);
-  startSession(jid);
-  startSessionTimeout(jid, makeTimeoutCallback(jid));
-
-  const dataFields = (Object.entries(currentData) as [string, unknown][])
-    .filter(([, v]) => v !== undefined && v !== null && v !== "")
-    .map(([k, v]) => `${k}: ${v}`)
-    .join("\n");
-
-  const contextMessage = `Stavo inserendo questo necrologio con i seguenti dati:\n${dataFields}\n\n${changeRequest}\n\nApplica la modifica, verifica che tutti i dati siano corretti, mostra il riepilogo aggiornato come verrà pubblicato e chiedi conferma all'operatore.`;
-
-  const response = await chat(jid, contextMessage);
-  await handleAiResponse(jid, response);
 }
 
 async function cleanupSession(jid: string, reason = "cleanup"): Promise<void> {
+  const session = getSession(jid);
+  if (session) bindTraceSession(session);
+  trace("session.end", { reason, revision: session?.revision, state: session?.state });
   clearChatHistory(jid);
   deleteSession(jid, reason);
-  if (browserBusyJid === jid) {
-    await closeBrowser();
-    browserBusyJid = null;
-    bus.emit("browser:busy", null);
+  if (session) await releaseBrowser(session);
+}
+
+function resetTimeout(jid: string, session: Session): void {
+  startSessionTimeout(jid, () => {
+    if (!active(jid, session) || session.state === "submitting") return;
+    const uncertain = session.state === "uncertain";
+    void cleanupSession(jid, "timeout").then(() => sendMessage(jid, uncertain
+      ? "Sessione chiusa. L'esito della pubblicazione resta da verificare sul sito prima di riprovare."
+      : "Sessione scaduta per inattività. Nessun necrologio è stato pubblicato. Invia #necro per ricominciare."))
+      .catch(() => console.error("Session timeout cleanup failed"));
+  });
+}
+
+async function presentDraft(jid: string, session: Session): Promise<void> {
+  if (!session.data || !active(jid, session)) return;
+  const revision = session.revision;
+  const started = Date.now();
+  trace("preview.start", { revision, previewOnly: config.PREVIEW_ONLY, dryRun: config.DRY_RUN });
+  const data = { ...session.data };
+  session.state = "collecting";
+  session.previewRevision = null;
+  await releaseBrowser(session);
+  if (!active(jid, session, revision)) return;
+  const sent = await sendMessage(jid, generateTextPreview(data) + (config.PREVIEW_ONLY ? instructions : ""));
+  trace("preview.text", { revision, outcome: sent ? "ok" : "failed" });
+  if (!active(jid, session, revision)) return;
+  if (!sent) {
+    trace("preview.error", { revision, reason: "delivery_failed", outcome: "blocked", durationMs: Date.now() - started });
+    await sendMessage(jid, "Anteprima non inviata: la conferma è bloccata. Invia #anteprima per riprovare; la bozza è conservata.");
+    return;
   }
-}
-
-function makeTimeoutCallback(jid: string): () => void {
-  return async () => {
-    console.log(`⏰ Sessione scaduta per timeout per ${jid}`);
-    await cleanupSession(jid);
-    await sendMessage(
-      jid,
-      "⏰ La sessione è scaduta per inattività (30 min). Nessun necrologio è stato pubblicato. Invia #necro per ricominciare."
-    );
-  };
-}
-
-async function handleConfirm(jid: string): Promise<void> {
-  const session = getSession(jid);
-  if (!session || session.state !== "confirming") return;
-
-  const cognome = session.data!.cognome_defunto;
-  const nome = session.data!.nome_defunto;
-  const tipologia = session.data!.tipologia;
-  console.log(`📋 handleConfirm: ${cognome} ${nome} (${tipologia}) — modo: ${config.PREVIEW_ONLY ? "PREVIEW_ONLY" : config.DRY_RUN ? "DRY_RUN" : "PRODUZIONE"}`);
-
   if (config.PREVIEW_ONLY) {
-    console.log(`👁️ PREVIEW_ONLY: necrologio di ${cognome} ${nome} — solo anteprima`);
-    await cleanupSession(jid);
-    await sendMessage(
-      jid,
-      `👁️ [PREVIEW] Necrologio di ${cognome} ${nome} — modo anteprima, nessuna pubblicazione. Invia #necro per un'altra prova.`
-    );
-  } else if (config.DRY_RUN) {
-    console.log(`🧪 DRY_RUN: si sarebbe pubblicato il necrologio di ${cognome} ${nome}`);
-    await cleanupSession(jid);
-    await sendMessage(
-      jid,
-      `🧪 [DRY_RUN] Necrologio di ${cognome} ${nome} NON pubblicato (modo prova). Invia #necro per un'altra prova.`
-    );
-  } else {
-    try {
-      console.log(`🔴 PUBBLICAZIONE REALE: ${cognome} ${nome} (${tipologia}) — invio del modulo...`);
-      await sendMessage(jid, "⏳ Sto pubblicando il necrologio, un momento...");
-      await submitForm();
-      console.log(`✅ PUBBLICATO: ${cognome} ${nome} (${tipologia}) per ${jid}`);
-      setLastPublished(jid, cognome, nome);
-      await cleanupSession(jid);
-      await sendMessage(
-        jid,
-        `✅ Necrologio di ${cognome} ${nome} pubblicato correttamente su amcannunci.it\n\n💡 Se vuoi cancellarlo, invia #elimina entro 24 ore.`
-      );
-    } catch (error) {
-      console.error(`❌ PUBBLICAZIONE FALLITA: ${cognome} ${nome} (${tipologia}):`, error);
-      await cleanupSession(jid);
-      await sendMessage(jid, "❌ Errore durante la pubblicazione del necrologio. Riprova con #necro.");
-    }
-  }
-}
-
-async function handleAiResponse(jid: string, response: string | NecrologioData): Promise<void> {
-  if (typeof response === "string") {
-    console.log(`✅ Risposta da Grok (${response.length} chars)`);
-    await sendMessage(jid, response);
+    setConfirming(jid, data, Buffer.alloc(0));
+    trace("preview.ready", { revision, previewRevision: session.previewRevision ?? undefined, outcome: "ok", durationMs: Date.now() - started });
+    resetTimeout(jid, session);
     return;
   }
-
-  // NecrologioData received
-  console.log(`📋 Dati completi ricevuti (${response.tipologia})`);
-
-  // Always send the text preview first so the operator sees how it looks
-  const preview = generateTextPreview(response);
-  await sendMessage(jid, preview);
-
-  if (config.PREVIEW_ONLY) {
-    // Preview mode: no browser
-    setConfirming(jid, response, Buffer.alloc(0));
-    startSessionTimeout(jid, makeTimeoutCallback(jid));
-
-    await sendMessage(
-      jid,
-      "Controlla l'anteprima qui sopra 👆\n\n✅ #conferma — tutto ok\n✏️ Scrivi cosa cambiare\n🚫 #rifiuta — scarta tutto"
-    );
+  if (browserOwner || deleting) {
+    trace("preview.error", { revision, outcome: "blocked", reason: "browser_busy" });
+    await sendMessage(jid, "Il browser è occupato. La bozza è conservata: invia #anteprima fra poco.");
     return;
   }
-
-  // Browser mode: fill form and send screenshot
-  console.log(`🌐 Compilando il modulo (${response.tipologia})...`);
-
-  if (browserBusyJid && browserBusyJid !== jid) {
-    await sendMessage(
-      jid,
-      "⏳ C'è un altro necrologio in fase di conferma. Riprova tra qualche minuto."
-    );
-    deleteSession(jid);
-    return;
-  }
-
-  await sendMessage(jid, "⏳ Sto compilando il modulo sul sito, aspetta qualche secondo...");
-
+  browserOwner = { jid, session };
+  bus.emit("browser:busy", jid);
   try {
-    browserBusyJid = jid;
-    bus.emit("browser:busy", jid);
-    const photoBuffer = getPhoto(jid);
-    const screenshot = await fillFormAndScreenshot(response, photoBuffer);
-    setConfirming(jid, response, screenshot);
-    startSessionTimeout(jid, makeTimeoutCallback(jid));
-
-    const imgSent = await sendImage(
-      jid,
-      screenshot,
-      "👆 Anteprima dal sito\n\n✅ #conferma — pubblica\n✏️ Scrivi cosa cambiare\n🚫 #rifiuta — scarta tutto"
-    );
-    if (!imgSent) {
-      console.error(`❌ No se pudo enviar screenshot a ${jid} — el usuario NO vio la anteprima`);
-      await sendMessage(jid, "⚠️ Non sono riuscito a inviare l'anteprima. Prova con #conferma per pubblicare o #rifiuta per scartare.");
-    } else {
-      console.log(`✅ Screenshot enviado a ${jid} (${screenshot.length} bytes)`);
-    }
-  } catch (error) {
-    console.error("❌ Errore con Puppeteer:", error);
-    browserBusyJid = null;
-    bus.emit("browser:busy", null);
-    await closeBrowser();
-    deleteSession(jid);
-    await sendMessage(jid, "❌ Errore durante la compilazione del modulo. Riprova con #necro.");
+    const screenshot = await fillFormAndScreenshot(data, getPhoto(jid), session.controller.signal);
+    trace("preview.form", { revision, outcome: "ok", durationMs: Date.now() - started });
+    if (!active(jid, session, revision)) return;
+    const delivered = await sendPhoto(jid, screenshot, "Anteprima verificata dal sito" + instructions);
+    trace("preview.image", { revision, outcome: delivered ? "ok" : "failed" });
+    if (!active(jid, session, revision)) return;
+    if (!delivered) throw new Error("Anteprima non inviata.");
+    setConfirming(jid, data, screenshot);
+    trace("preview.ready", { revision, previewRevision: session.previewRevision ?? undefined, outcome: "ok", durationMs: Date.now() - started });
+    resetTimeout(jid, session);
+  } catch {
+    trace("preview.error", { revision, reason: "preview_failed", outcome: "blocked", durationMs: Date.now() - started });
+    await releaseBrowser(session);
+    if (active(jid, session, revision)) await sendMessage(jid,
+      "Non ho potuto verificare o inviare l'anteprima del sito. La conferma è bloccata e la bozza è conservata. Invia #anteprima per riprovare.");
   }
+}
+
+async function handleConfirm(jid: string, session: Session): Promise<void> {
+  trace("confirmation", { revision: session.revision, previewRevision: session.previewRevision ?? undefined, state: session.state });
+  if (!session.data || session.state !== "confirming" || session.previewRevision !== session.revision) {
+    await sendMessage(jid, "Serve l'anteprima aggiornata prima di confermare. Invia #anteprima.");
+    return;
+  }
+  const data = session.data;
+  const name = visibleName(data);
+  if (config.PREVIEW_ONLY || config.DRY_RUN) {
+    trace("publication", { outcome: "blocked", reason: "test_mode", previewOnly: config.PREVIEW_ONLY, dryRun: config.DRY_RUN });
+    const mode = config.PREVIEW_ONLY ? "PREVIEW" : "DRY_RUN";
+    await cleanupSession(jid);
+    await sendMessage(jid, `[${mode}] ${name}: prova completata, nessuna pubblicazione. Invia #necro per un'altra prova.`);
+    return;
+  }
+  if (browserOwner?.session !== session) {
+    session.previewRevision = null;
+    session.state = "collecting";
+    await sendMessage(jid, "Il modulo non è più disponibile. Invia #anteprima per verificarlo di nuovo.");
+    return;
+  }
+  session.state = "submitting";
+  trace("publication", { outcome: "ok", state: session.state });
+  clearSessionTimeout(jid);
+  try {
+    await submitForm(data, session.controller.signal);
+    trace("publication", { outcome: "applied" });
+    setLastPublished(jid, data.cognome_defunto, data.nome_defunto);
+    await cleanupSession(jid);
+    await sendMessage(jid, `${name}: pubblicato correttamente su amcannunci.it.`);
+  } catch (error) {
+    session.previewRevision = null;
+    session.state = error instanceof PublicationUncertainError ? "uncertain" : "collecting";
+    trace("publication", { outcome: session.state === "uncertain" ? "uncertain" : "failed", state: session.state });
+    await releaseBrowser(session);
+    resetTimeout(jid, session);
+    await sendMessage(jid, session.state === "uncertain"
+      ? "Il sito non ha confermato l'esito dopo l'invio. Il necrologio potrebbe essere già pubblicato: verifica sul sito prima di riprovare. Non invierò una seconda pubblicazione."
+      : "Pubblicazione interrotta prima del salvataggio finale. La bozza è conservata; invia #anteprima per verificarla di nuovo.");
+  }
+}
+
+async function cancelSession(jid: string, admin = false): Promise<boolean> {
+  const session = getSession(jid);
+  if (session) bindTraceSession(session);
+  trace("cancellation", { state: session?.state, reason: admin ? "admin_cancel" : "user_cancel" });
+  if (!session) return false;
+  if (session.state === "submitting") {
+    trace("cancellation", { outcome: "blocked", state: session.state });
+    await sendMessage(jid, "Invio al sito in corso: non posso annullarlo con certezza. Attendi l'esito.");
+    return false;
+  }
+  const uncertain = session.state === "uncertain";
+  await cleanupSession(jid, admin ? "admin_cancel" : "user_cancel");
+  trace("cancellation", { outcome: "cancelled" });
+  await sendMessage(jid, uncertain
+    ? "Sessione chiusa. Verifica sul sito l'esito dell'invio precedente prima di creare un altro annuncio."
+    : "Sessione cancellata. Nessun necrologio è stato pubblicato.");
+  return true;
 }
 
 async function handleMessageInternal(jid: string, text: string, imageBuffer?: Buffer): Promise<void> {
-  // If an image is received during an active session, store it
-  if (imageBuffer && hasSession(jid)) {
-    setPhoto(jid, imageBuffer);
-    console.log(`📷 Foto guardada para sesión de ${jid} (${imageBuffer.length} bytes)`);
-    if (text === "[foto]") {
-      // Photo without caption — notify and let AI know
-      const session = getSession(jid);
-      if (session?.state === "collecting") {
-        startSessionTimeout(jid, makeTimeoutCallback(jid));
-        try {
-          const response = await chat(jid, "[L'operatore ha mandato una foto per il necrologio]");
-          await handleAiResponse(jid, response);
-        } catch (error) {
-          console.error("❌ Errore nell'elaborazione:", error);
-          await sendMessage(jid, "📷 Foto ricevuta! La userò per il necrologio.");
-        }
-      } else if (session?.state === "confirming") {
-        // Photo added while confirming: restart from scratch with updated data
-        await sendMessage(jid, "📷 Foto ricevuta! Aggiorno il modulo con la foto...");
-        try {
-          await restartWithChange(jid, session.data!, "L'operatore ha aggiunto una foto al necrologio. Aggiungila e aggiorna il riepilogo.");
-        } catch (error) {
-          console.error("❌ Errore nel riavvio con foto:", error);
-          await sendMessage(jid, "Si è verificato un errore. Riprova o invia #cancella per annullare.");
-        }
-      } else {
-        await sendMessage(jid, "📷 Foto ricevuta! La userò per il necrologio.");
-      }
-      return;
-    }
-    // If there's a caption with the image, prepend photo context
-    text = `[L'operatore ha mandato una foto] ${text}`;
+  const lower = text.toLocaleLowerCase("it").trim();
+  const isNew = /^#necro(?:\s|$)/i.test(text.trim());
+  let session = getSession(jid);
+  if (session?.state === "uncertain") {
+    await sendMessage(jid, "Prima verifica l'esito sul sito. Dopo la verifica, #cancella chiude questa sessione.");
+    return;
   }
-
-  const lower = text.toLowerCase().trim();
-
-  // --- #elimina: cancel a published necrologio ---
-  if (lower === TAG_ELIMINA || lower.startsWith(TAG_ELIMINA + " ")) {
-    if (config.PREVIEW_ONLY) {
-      await sendMessage(jid, "👁️ Modo anteprima attivo — cancellazione non disponibile.");
+  if (lower === "#elimina") {
+    trace("turn.route", { route: "delete_publication" });
+    if (config.PREVIEW_ONLY || config.DRY_RUN) {
+      await sendMessage(jid, "Modo prova: cancellazione sul sito bloccata.");
       return;
     }
-
-    const lastPub = getLastPublished(jid);
-    if (!lastPub) {
-      await sendMessage(
-        jid,
-        "Non c'è nessun necrologio recente da eliminare. Puoi cancellare solo necrologi pubblicati nelle ultime 24 ore."
-      );
+    const last = getLastPublished(jid);
+    if (!last || browserOwner || deleting) {
+      await sendMessage(jid, "Nessun annuncio recente disponibile oppure browser occupato. Verifica dal pannello del sito.");
       return;
     }
-
-    if (browserBusyJid && browserBusyJid !== jid) {
-      await sendMessage(jid, "⏳ Il browser è occupato. Riprova tra qualche minuto.");
-      return;
-    }
-
+    deleting = true;
+    bus.emit("browser:busy", jid);
     try {
-      browserBusyJid = jid;
-      bus.emit("browser:busy", jid);
-      await sendMessage(jid, `🔍 Cerco il necrologio di ${lastPub.cognome} ${lastPub.nome} per cancellarlo...`);
-      const result = await cancelNecrologio(lastPub.cognome, lastPub.nome);
-
-      if (result.success) {
-        await sendMessage(jid, `✅ ${result.message}`);
-      } else {
-        await sendMessage(jid, `❌ ${result.message}`);
-      }
-    } catch (error) {
-      console.error("❌ Errore nella cancellazione:", error);
-      await sendMessage(jid, "❌ Errore durante la cancellazione del necrologio. Riprova.");
+      const result = await cancelNecrologio(last.cognome, last.nome);
+      await sendMessage(jid, result.message);
+    } catch {
+      await sendMessage(jid, "Cancellazione non confermata: verifica sul sito prima di riprovare.");
     } finally {
       await closeBrowser();
-      browserBusyJid = null;
+      deleting = false;
       bus.emit("browser:busy", null);
     }
     return;
   }
-
-  // --- #cancella: cancel from any state ---
-  if (lower === TAG_CANCELLA && hasSession(jid)) {
-    console.log(`🛑 Sessione cancellata dall'utente per ${jid}`);
-    await cleanupSession(jid);
-    await sendMessage(jid, "🚫 Sessione cancellata. Nessun necrologio è stato pubblicato.");
-    return;
-  }
-
-  // --- #conferma ---
-  if (lower === TAG_CONFERMA) {
-    const session = getSession(jid);
-    if (session?.state === "confirming") {
-      await handleConfirm(jid);
-      return;
-    }
-    // If in collecting state, tell user to wait — AI is still processing
-    if (session?.state === "collecting") {
-      console.log(`⏳ #conferma durante collecting — IA ancora in elaborazione`);
-      await sendMessage(jid, "⏳ Sto ancora elaborando i dati... un attimo e ti mostro l'anteprima.");
-      return;
-    }
-    return;
-  }
-
-  // --- #rifiuta: only in confirming state ---
-  if (lower === TAG_RIFIUTA) {
-    const session = getSession(jid);
-    if (!session || session.state !== "confirming") {
-      return;
-    }
-
-    console.log(`🚫 Necrologio rifiutato da ${jid}`);
-    await cleanupSession(jid);
-    await sendMessage(jid, "🚫 Sessione cancellata. Nessun necrologio è stato pubblicato.");
-    return;
-  }
-
-  // --- #necro: start new session ---
-  const isNewSession = lower.startsWith(TAG_NECRO);
-  const sessionExists = hasSession(jid);
-
-  if (!isNewSession && !sessionExists) return;
-
-  // If in confirming state and user sends something other than tags, treat as a modification request
-  if (sessionExists) {
-    const session = getSession(jid);
-    if (session?.state === "confirming" && !isNewSession) {
-      console.log(`✏️ Richiesta di modifica da ${jid} in stato confirming`);
-      try {
-        await restartWithChange(jid, session.data!, `L'operatore chiede questa modifica: "${text}"`);
-      } catch (error) {
-        console.error("❌ Errore nella modifica:", error);
-        await sendMessage(jid, "Si è verificato un errore. Riprova o invia #cancella per annullare.");
-      }
-      return;
-    }
-  }
-
-  if (isNewSession) {
-    // Clean up any previous session
-    if (sessionExists) {
-      await cleanupSession(jid);
-    }
-
-    // Check browser availability (only if not PREVIEW_ONLY)
-    if (!config.PREVIEW_ONLY && browserBusyJid && browserBusyJid !== jid) {
-      await sendMessage(
-        jid,
-        "⏳ C'è un altro necrologio in fase di conferma. Riprova tra qualche minuto."
-      );
-      return;
-    }
-
+  if (isNew) {
+    if (session) await cleanupSession(jid);
     startSession(jid);
-    startSessionTimeout(jid, makeTimeoutCallback(jid));
-
-    const message = text.slice(TAG_NECRO.length).trim();
-    if (!message) {
-      // Session opened, AI is listening — just greet
-      await sendMessage(
-        jid,
-        "📝 Sessione aperta. Dimmi i dati del necrologio.\n\nPuoi scrivermi tutto insieme o poco alla volta. Invia #cancella per chiudere."
-      );
+    session = getSession(jid)!;
+    bindTraceSession(session);
+    trace("session.start", { revision: session.revision });
+    trace("turn.route", { route: "new" });
+    text = text.trim().slice("#necro".length).trim();
+    if (!text) {
+      resetTimeout(jid, session);
+      await sendMessage(jid, "Sessione aperta. Dimmi i dati o incolla il testo: puoi scrivermi tutto insieme o poco alla volta. Ti aiuto a completarlo. #cancella per chiudere.");
       return;
     }
-
-    try {
-      console.log(`🤖 Invio a Grok...`);
-      const response = await chat(jid, message);
-      await handleAiResponse(jid, response);
-    } catch (error) {
-      console.error("❌ Errore nell'elaborazione del messaggio:", error);
-      await cleanupSession(jid);
-      await sendMessage(jid, "Si è verificato un errore nell'elaborazione del messaggio. Riprova.");
-    }
+  }
+  if (!session) { trace("turn.route", { route: "no_session", outcome: "ignored" }); return; }
+  resetTimeout(jid, session);
+  if (lower === "#conferma") { trace("turn.route", { route: "confirm" }); await handleConfirm(jid, session); return; }
+  if (lower === "#anteprima") {
+    trace("turn.route", { route: "preview" });
+    if (session.data) await presentDraft(jid, session);
+    else await sendMessage(jid, "Non c'è ancora una bozza completa: invia testo, nome e località.");
     return;
   }
-
-  // --- Continuing collecting session ---
-  const session = getSession(jid);
-  if (!session || session.state !== "collecting") return;
-
-  // Reset timeout on each message
-  startSessionTimeout(jid, makeTimeoutCallback(jid));
-
+  if (lower.startsWith("#") && !isNew && lower !== "#riprova") {
+    trace("turn.route", { route: "unknown_command" });
+    await sendMessage(jid, "Comandi disponibili: #anteprima, #riprova, #conferma, #cancella, #necro.");
+    return;
+  }
+  if (imageBuffer) {
+    setPhoto(jid, imageBuffer);
+    if (session.data) {
+      updateDraft(jid, session.data);
+      await releaseBrowser(session);
+    }
+    trace("photo.received", { hasPhoto: true, revision: session.revision, outcome: "ok" });
+    if (text === "[foto]") {
+      if (session.data?.foto_tipo) await presentDraft(jid, session);
+      else await sendMessage(jid, "Foto ricevuta. La vuoi a colori o in bianco e nero? Su una o due colonne?");
+      return;
+    }
+  }
+  const revision = session.revision;
   try {
-    console.log(`🤖 Invio a Grok...`);
-    const response = await chat(jid, text);
-    await handleAiResponse(jid, response);
+    const retry = lower === "#riprova";
+    if (!session.data && !retry) {
+      if (session.originalMessages.join("").length + text.length > 30000 || session.originalMessages.length >= 100) {
+        await sendMessage(jid, "Il testo supera il limite della sessione. L'originale ricevuto è conservato; usa #cancella per ripartire con un testo più breve.");
+        return;
+      }
+      session.originalMessages.push(text);
+    }
+    trace("turn.route", { route: "ai", revision, sourceCount: session.originalMessages.length });
+    const response = await chat(jid, retry ? "Prepara di nuovo la bozza usando l'originale conservato, senza modificarlo." : text,
+      { sources: session.originalMessages, draft: session.data, hasPhoto: !!getPhoto(jid), signal: session.controller.signal });
+    if (!active(jid, session, revision)) { trace("turn.stale", { reason: "aborted", outcome: "ignored", revision }); return; }
+    trace("turn.route", { action: response.action });
+    if (response.action === "ask") { trace("edit.result", { outcome: "clarification", revision }); await sendMessage(jid, response.text); return; }
+    if (response.action === "show") {
+      trace("edit.result", { outcome: "unchanged", revision });
+      await sendMessage(jid, session.data ? generateTextPreview(session.data) + instructions : "Invia il testo esatto da preparare.");
+      return;
+    }
+    if (response.action === "draft") {
+      if (session.data) throw new FlowError("full_redraft", "La riscrittura completa non è una modifica puntuale.");
+      updateDraft(jid, validateDraft(response.data));
+      trace("draft.validated", { revision, nextRevision: session.revision, outcome: "ok" });
+    } else {
+      if (!session.data) throw new FlowError("invalid_operation", "Manca la bozza da modificare.");
+      updateDraft(jid, applyEdits(session.data, response.operations, text));
+      trace("edit.result", { revision, nextRevision: session.revision, outcome: "applied" });
+    }
+    await presentDraft(jid, session);
   } catch (error) {
-    console.error("❌ Errore nell'elaborazione del messaggio:", error);
-    await sendMessage(jid, "Si è verificato un errore nell'elaborazione del messaggio. Riprova.");
+    const reason = failureReason(error);
+    trace("turn.error", { reason, revision, outcome: "failed" });
+    if (active(jid, session, revision)) await sendMessage(jid, session.data
+      ? editFailure(reason)
+      : "Non ho potuto completare la bozza. La conversazione è conservata: invia #riprova per riprendere dai dati che mi hai già dato.");
   }
 }
 
-// Exported wrapper that serializes message processing per JID
 export async function handleMessage(jid: string, text: string, imageBuffer?: Buffer): Promise<void> {
-  const prev = processingLock.get(jid) ?? Promise.resolve();
-  const current = prev.then(() => handleMessageInternal(jid, text, imageBuffer).catch((e) => {
-    console.error(`❌ Error no manejado para ${jid}:`, e);
-  }));
-  processingLock.set(jid, current);
-  await current;
+  return withTrace(async () => {
+    const started = Date.now();
+    const receivedSession = getSession(jid);
+    if (receivedSession) bindTraceSession(receivedSession);
+    trace("turn.received", { inputChars: text.length, hasImage: !!imageBuffer, revision: receivedSession?.revision,
+      state: receivedSession?.state, previewOnly: config.PREVIEW_ONLY, dryRun: config.DRY_RUN });
+    try {
+      if (["#cancella", "#rifiuta"].includes(text.trim().toLowerCase())) { await cancelSession(jid); return; }
+      const receivedRevision = receivedSession?.revision;
+      const confirming = text.trim().toLowerCase() === "#conferma";
+      const confirmationEligible = receivedSession?.state === "confirming"
+        && receivedSession.previewRevision === receivedRevision && !processingLock.has(jid);
+      const previous = processingLock.get(jid) ?? Promise.resolve();
+      const current = previous.then(async () => {
+        trace("turn.started", { queueMs: Date.now() - started });
+        if (confirming && (!confirmationEligible || getSession(jid) !== receivedSession || getSession(jid)?.revision !== receivedRevision)) {
+          trace("confirmation", { outcome: "blocked", reason: "stale_confirmation" });
+          await sendMessage(jid, "Conferma non applicata: controlla l'ultima anteprima pronta e invia di nuovo #conferma.");
+          return;
+        }
+        if (receivedSession && getSession(jid) !== receivedSession && !/^#necro(?:\s|$)/i.test(text.trim())) { trace("turn.stale", { outcome: "ignored", reason: "aborted" }); return; }
+        await handleMessageInternal(jid, text, imageBuffer);
+      }).catch(error => {
+        trace("turn.error", { outcome: "failed", reason: failureReason(error) });
+      });
+      processingLock.set(jid, current);
+      try { await current; } finally { if (processingLock.get(jid) === current) processingLock.delete(jid); }
+    } catch (error) {
+      trace("turn.error", { outcome: "failed", reason: failureReason(error) });
+    } finally {
+      const session = getSession(jid);
+      trace("turn.end", { durationMs: Date.now() - started, revision: session?.revision, state: session?.state });
+    }
+  });
 }
 
 export async function cancelSessionFromAdmin(jid: string): Promise<boolean> {
-  if (!hasSession(jid)) return false;
-  await cleanupSession(jid, "admin_cancel");
-  await sendMessage(jid, "⚠️ La sessione è stata annullata dall'amministratore.");
-  return true;
+  return withTrace(() => cancelSession(jid, true));
 }
 
 export async function handleConnectionError(): Promise<void> {
-  const activeJids = getActiveSessionJids();
-  console.log(`🔴 Notificando ${activeJids.length} sesiones activas sobre error de conexión...`);
-
-  for (const jid of activeJids) {
-    try {
-      await sendMessage(
-        jid,
-        "⚠️ C'è stato un problema di connessione. La sessione è stata persa.\nInvia #necro per ricominciare. Ci scusiamo per l'inconveniente."
-      );
-    } catch {
-      // Can't send — connection is down
-    }
-    await cleanupSession(jid);
-  }
-
-  // Clean up browser if active
-  if (browserBusyJid) {
-    try { await closeBrowser(); } catch {}
-    browserBusyJid = null;
-    bus.emit("browser:busy", null);
+  for (const jid of getActiveSessionJids()) {
+    const session = getSession(jid)!;
+    if (session.state === "submitting" || session.state === "uncertain") continue;
+    await withTrace(() => cleanupSession(jid, "connection_error"));
   }
 }

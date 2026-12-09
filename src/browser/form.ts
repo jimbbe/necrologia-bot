@@ -1,8 +1,14 @@
 import { Page } from "puppeteer";
 import type { NecrologioData } from "../session.js";
-import { ensureBrowser, getBrowser, getPage, fillTextarea, fillInput, login } from "./helpers.js";
+import { ensureBrowser, getPage, fillTextarea, fillInput, login, verifyFields } from "./helpers.js";
+import { config } from "../config.js";
+import { draftFingerprint, textFields, validateDraft } from "../draft.js";
+import { editorFields, type EditorField } from "./fields.js";
 import { step_simbolo } from "./media.js";
 import { step_foto } from "./media.js";
+
+let prepared: { page: Page; fingerprint: string; fields: EditorField[] } | null = null;
+export class PublicationUncertainError extends Error {}
 
 async function navigateToInserisci(pg: Page): Promise<void> {
   console.log("📝 Navegando a inserisci...");
@@ -28,13 +34,14 @@ async function step1_testata(pg: Page, data: NecrologioData): Promise<void> {
   const tipValue = data.tipologia;
   await pg.evaluate((val: string) => {
     const sel = document.querySelector('select[name="tipologia"]') as HTMLSelectElement | null;
-    if (!sel) return;
+    if (!sel) throw new Error("Selettore tipologia assente.");
     const normalizedVal = val.replace(/[_-]/g, " ").toLowerCase();
     const opts = Array.from(sel.options);
     const opt = opts.find((o) => {
       const normalizedText = o.text.replace(/[_-]/g, " ").toLowerCase();
-      return normalizedText.includes(normalizedVal) || normalizedVal.includes(normalizedText);
+      return !!normalizedText.trim() && (normalizedText.includes(normalizedVal) || normalizedVal.includes(normalizedText));
     });
+    if (!opt) throw new Error("Tipologia non disponibile sul sito.");
     if (opt) {
       sel.value = opt.value;
       sel.dispatchEvent(new Event("change", { bubbles: true }));
@@ -54,31 +61,21 @@ async function step2_defunto(pg: Page, data: NecrologioData): Promise<void> {
 
   console.log(`   cognome_defunto: "${data.cognome_defunto}"`);
   console.log(`   nome_defunto: "${data.nome_defunto}"`);
-  await pg.type('input[name="cognome_defunto"]', data.cognome_defunto);
-  await pg.type('input[name="nome_defunto"]', data.nome_defunto);
+  await fillInput(pg, 'input[name="cognome_defunto"]', data.cognome_defunto);
+  await fillInput(pg, 'input[name="nome_defunto"]', data.nome_defunto);
 
   if (data.tipologia === "annuncio_famiglia") {
     console.log(`   annuncio_famiglia extras: comune_nascita=${data.comune_nascita || "N/A"}, comune_morte=${data.comune_morte || "N/A"}, data_morte=${data.data_morte || "N/A"}`);
     if (data.comune_nascita) {
-      await pg.evaluate((val: string) => {
-        const sel = document.querySelector('select[name="comune_nascita"]') as HTMLSelectElement | null;
-        if (sel) {
-          sel.value = val;
-          sel.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      }, data.comune_nascita);
+      await pg.select('select[name="comune_nascita"]', data.comune_nascita);
+      await verifyFields(pg, [{ selectors: ['select[name="comune_nascita"]'], value: data.comune_nascita, required: true }]);
     }
     if (data.comune_morte) {
-      await pg.evaluate((val: string) => {
-        const sel = document.querySelector('select[name="comune_morte"]') as HTMLSelectElement | null;
-        if (sel) {
-          sel.value = val;
-          sel.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      }, data.comune_morte);
+      await pg.select('select[name="comune_morte"]', data.comune_morte);
+      await verifyFields(pg, [{ selectors: ['select[name="comune_morte"]'], value: data.comune_morte, required: true }]);
     }
     if (data.data_morte) {
-      await pg.type('input[name="data_morte"]', data.data_morte);
+      await fillInput(pg, 'input[name="data_morte"]', data.data_morte);
     }
   }
 
@@ -110,21 +107,14 @@ async function step2_defunto(pg: Page, data: NecrologioData): Promise<void> {
 // Step 3: click "qui" link (skip similarity)
 async function step3_skipSimilar(pg: Page): Promise<void> {
   console.log("📋 Paso 3: Saltando página de similaridad...");
-  const clicked = await pg.evaluate(() => {
-    const links = Array.from(document.querySelectorAll("a"));
-    const link = links.find(
-      (a) => a.textContent && a.textContent.trim().toLowerCase() === "qui"
-    );
-    if (link) {
+  await Promise.all([
+    pg.waitForNavigation({ waitUntil: "networkidle2", timeout: 15000 }),
+    pg.evaluate(() => {
+      const link = Array.from(document.querySelectorAll("a")).find(a => a.textContent?.trim().toLowerCase() === "qui");
+      if (!link) throw new Error("Link per continuare assente.");
       link.click();
-      return true;
-    }
-    return false;
-  });
-  if (!clicked) {
-    throw new Error("No se encontró el link 'qui' en la página de similaridad");
-  }
-  await pg.waitForNavigation({ waitUntil: "networkidle2", timeout: 15000 });
+    }),
+  ]);
 }
 
 // Wait for the editor's main textarea, with diagnostic logging on failure
@@ -183,183 +173,105 @@ async function step4_editor(pg: Page, data: NecrologioData, photoBuffer?: Buffer
     await waitForEditor(pg, "vuelta de ins_foto");
   }
 
-  // nome_defunto_obbligatorio: usa nome_visualizzato (orden del operador) o fallback cognome+nome
-  const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
-  const nomeObbligatorio = data.nome_visualizzato
-    || `${capitalize(data.cognome_defunto)} ${capitalize(data.nome_defunto)}`;
-  console.log(`   nome_defunto_obbligatorio: "${nomeObbligatorio}"`);
-  await fillTextarea(pg, 'textarea[name="CENTER_1_82_nome-defunto-obbligatorio"]', nomeObbligatorio);
-
-  // Helper to fill or clear a textarea — ensures draft values from previous sessions don't persist
-  const fillOrClear = async (selector: string, value: string | undefined, fieldName: string) => {
-    await fillTextarea(pg, selector, value || "");
-    if (value) filledFields.push(fieldName);
-  };
-
-  // Common fields (all tipologie)
-  const filledFields: string[] = ["nome_defunto_obbligatorio"];
-  await fillOrClear('textarea[name="RIGHT_1_76_ver"]', data.versetto, "versetto");
-  await fillOrClear('textarea[name="LEFT_1_90_tes"]', data.testo_apertura, "testo_apertura");
-  await fillOrClear('textarea[name="CENTER_1_79_tit"]', data.titolo_defunto, "titolo_defunto");
-  await fillOrClear('textarea[name="LEFT_1_87_tes"]', data.testo_chiusura, "testo_chiusura");
-  await fillOrClear('textarea[name="LEFT_1_88_loc"]', data.localita, "localita");
-
-  if (data.sottotitolo_defunto) {
-    await fillInput(pg, 'input[name="CENTER_1_437_sot"]', data.sottotitolo_defunto);
-    filledFields.push("sottotitolo_defunto");
-  } else {
-    await fillInput(pg, 'input[name="CENTER_1_437_sot"]', "");
-  }
-
-  // Fields for annuncio_famiglia, anniversario, ringraziamento-trigesimo
-  await fillOrClear('textarea[name="LEFT_1_89_tes"]', data.testo_centrale, "testo_centrale");
-  await fillOrClear('textarea[name="LEFT_1_84_ono-funebri"]', data.onoranze_funebri, "onoranze_funebri");
-
-  // Anniversario-specific editor fields
-  if (data.tipologia === "anniversario") {
-    const val = data.titolo_necrologio || "";
-    const filled = await fillTextarea(pg, 'textarea[name="CENTER_2_78_titolo-necrologio-obbligatorio"]', val);
-    if (!filled) {
-      await fillTextarea(pg, 'textarea[name="CENTER_1_78_titolo-necrologio-obbligatorio"]', val);
+  const fields = editorFields(data);
+  for (const field of fields) {
+    let found = false;
+    for (const selector of field.selectors) {
+      if (!(await pg.$(selector))) continue;
+      await fillTextarea(pg, selector, field.value);
+      found = true;
+      break;
     }
-    await fillTextarea(pg, 'textarea[name="LEFT_3_81_dat"]', data.data_morte || "");
-    await fillTextarea(pg, 'textarea[name="RIGHT_1_502_dat"]', data.data_anniversario || "");
+    if (!found && (field.required || field.value)) throw new Error(`Campo necessario assente: ${field.selectors[0]}`);
   }
+  await verifyFields(pg, fields);
+  const ordGeo = await pg.$('select[name="ord_geo"]');
+  if (ordGeo) await pg.select('select[name="ord_geo"]', "1");
 
-  // Ringraziamento-trigesimo specific editor fields
-  if (data.tipologia === "ringraziamento-trigesimo") {
-    const val = data.titolo_necrologio || "";
-    const filled = await fillTextarea(pg, 'textarea[name="CENTER_1_78_titolo-necrologio-obbligatorio"]', val);
-    if (!filled) {
-      await fillTextarea(pg, 'textarea[name="CENTER_2_78_titolo-necrologio-obbligatorio"]', val);
-    }
-  }
-
-  // ord_geo = 1 (Sassari)
-  const ordGeoSel = await pg.$('select[name="ord_geo"]');
-  if (ordGeoSel) {
-    await pg.select('select[name="ord_geo"]', "1");
-  }
-
-  console.log(`   Campos llenados en editor: ${filledFields.join(", ")}`);
-
-  // Click Anteprima and capture the preview
-  console.log("📸 Haciendo click en Anteprima...");
-
-  const popupPromise = new Promise<Page>((resolve) => {
-    getBrowser()!.once("targetcreated", async (target) => {
-      const newPage = await target.page();
-      if (newPage) resolve(newPage);
-    });
-  });
-
-  await pg.click('input[value="Anteprima"]');
-
-  let screenshotBuffer: Buffer;
+  let resolvePopup: (page: Page | null) => void;
+  const popupPromise = new Promise<Page | null>(resolve => { resolvePopup = resolve; });
+  const onPopup = (popup: Page | null) => resolvePopup(popup);
+  pg.on("popup", onPopup);
+  const timer = setTimeout(() => resolvePopup(null), 15000);
+  let popup: Page | null = null;
   try {
-    const popup = await Promise.race([
-      popupPromise,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 15000)),
-    ]);
-
-    if (popup) {
-      await popup.waitForSelector("body", { timeout: 10000 });
-      await new Promise((r) => setTimeout(r, 2000));
-      const raw = await popup.screenshot({ fullPage: true });
-      screenshotBuffer = Buffer.from(raw);
-      await popup.close();
-    } else {
-      await new Promise((r) => setTimeout(r, 3000));
-      const raw = await pg.screenshot({ fullPage: true });
-      screenshotBuffer = Buffer.from(raw);
-
-      if (pg.url().includes("anteprima")) {
-        const chiudiBtn = await pg.$('input[value="Chiudi"]');
-        if (chiudiBtn) {
-          await Promise.all([
-            pg.waitForNavigation({ waitUntil: "networkidle2", timeout: 15000 }),
-            chiudiBtn.click(),
-          ]);
-        } else {
-          await pg.goBack({ waitUntil: "networkidle2" });
-        }
-      }
+    await pg.click('input[value="Anteprima"]');
+    popup = await popupPromise;
+    const preview = popup || pg;
+    await preview.waitForSelector("body", { timeout: 10000 });
+    if (new URL(preview.url()).origin !== new URL(config.AMC_BASE_URL).origin
+      || await preview.$('[name="CENTER_1_82_nome-defunto-obbligatorio"]')) throw new Error("La pagina non è un'anteprima valida.");
+    const body = await preview.evaluate(() => document.body.innerText);
+    const compact = (value: string) => value.replace(/\s+/gu, " ").trim();
+    for (const field of textFields) {
+      if (data[field] && !compact(body).includes(compact(data[field]!))) throw new Error(`Testo assente nell'anteprima: ${field}`);
     }
-  } catch {
-    console.warn("⚠️ No se pudo capturar Anteprima, screenshot de la página actual");
-    const raw = await pg.screenshot({ fullPage: true });
-    screenshotBuffer = Buffer.from(raw);
+    const screenshot = Buffer.from(await preview.screenshot({ fullPage: true }));
+    if (!popup) {
+      const close = await pg.$('input[value="Chiudi"]');
+      await Promise.all([
+        pg.waitForNavigation({ waitUntil: "networkidle2", timeout: 15000 }),
+        close ? close.click() : pg.goBack({ waitUntil: "networkidle2" }),
+      ]);
+      await waitForEditor(pg, "ritorno dall'anteprima");
+    }
+    await verifyFields(pg, fields);
+    return screenshot;
+  } finally {
+    clearTimeout(timer);
+    pg.off("popup", onPopup);
+    if (popup && !popup.isClosed()) await popup.close();
   }
-
-  console.log("✅ Screenshot de Anteprima capturado");
-  return screenshotBuffer;
 }
 
-export async function fillFormAndScreenshot(data: NecrologioData, photoBuffer?: Buffer): Promise<Buffer> {
-  console.log(`\n${"=".repeat(60)}`);
-  console.log(`🌐 INICIO FORMULARIO: ${data.cognome_defunto} ${data.nome_defunto}`);
-  console.log(`   Tipologia: ${data.tipologia}`);
-  console.log(`   Campos: ${Object.entries(data).filter(([_, v]) => v != null).map(([k]) => k).join(", ")}`);
-  if (photoBuffer) console.log(`   Foto: ${photoBuffer.length} bytes`);
-  console.log(`${"=".repeat(60)}`);
-
+export async function fillFormAndScreenshot(data: NecrologioData, photoBuffer?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  if (config.PREVIEW_ONLY) throw new Error("Interazione col sito bloccata in PREVIEW_ONLY.");
+  validateDraft(data);
+  prepared = null;
+  const check = () => signal?.throwIfAborted();
+  check();
   const pg = await ensureBrowser();
-
-  await login(pg);
-  await navigateToInserisci(pg);
-  await step1_testata(pg, data);
-  await step2_defunto(pg, data);
-  await step3_skipSimilar(pg);
-  const screenshot = await step4_editor(pg, data, photoBuffer);
-
-  console.log(`✅ FORMULARIO COMPLETO — esperando confirmación del operador\n`);
+  check(); await login(pg);
+  check(); await navigateToInserisci(pg);
+  check(); await step1_testata(pg, data);
+  check(); await step2_defunto(pg, data);
+  check(); await step3_skipSimilar(pg);
+  check(); const screenshot = await step4_editor(pg, data, photoBuffer);
+  check();
+  prepared = { page: pg, fingerprint: draftFingerprint(data), fields: editorFields(data) };
   return screenshot;
 }
 
-export async function submitForm(): Promise<void> {
+export async function submitForm(data: NecrologioData, signal?: AbortSignal): Promise<void> {
+  if (config.PREVIEW_ONLY || config.DRY_RUN) throw new Error("Pubblicazione bloccata in modo prova.");
+  signal?.throwIfAborted();
+  const candidate = prepared;
+  prepared = null; // Every prepared form is single use, even after a failed attempt.
   const page = getPage();
-  if (!page || page.isClosed()) {
-    throw new Error("No hay formulario abierto para enviar");
-  }
-
-  // Step 5: Conferma
-  console.log("🚀 Paso 5: Haciendo click en Conferma...");
-  console.log(`   URL pre-conferma: ${page.url()}`);
+  if (!candidate || !page || page.isClosed() || page !== candidate.page
+    || candidate.fingerprint !== draftFingerprint(data)) throw new Error("Serve una nuova anteprima verificata.");
+  await verifyFields(page, candidate.fields);
+  signal?.throwIfAborted();
   await Promise.all([
     page.waitForNavigation({ waitUntil: "networkidle2", timeout: 20000 }),
     page.click('input[value="Conferma"]'),
   ]);
-  console.log(`   URL post-conferma: ${page.url()}`);
-
-  // Step 6: riferimento (cliente)
-  console.log("📋 Paso 6: Seleccionando riferimento (cliente=472096)...");
+  signal?.throwIfAborted();
   await page.waitForSelector('select[name="riferimento_s"]', { timeout: 10000 });
   await page.select('select[name="riferimento_s"]', "472096");
-  await new Promise((r) => setTimeout(r, 1000));
   await Promise.all([
-    page.waitForNavigation({ waitUntil: "networkidle2", timeout: 20000 }),
-    page.click("#Button1"),
+    page.waitForNavigation({ waitUntil: "networkidle2", timeout: 20000 }), page.click("#Button1"),
   ]);
-  console.log(`   URL post-riferimento: ${page.url()}`);
-
-  // Step 7: Salva Necrologio
-  console.log("💾 Paso 7: Salvando necrologio...");
+  signal?.throwIfAborted();
   await page.waitForSelector("#idBtnSalva", { timeout: 10000 });
-  await Promise.all([
-    page.waitForNavigation({ waitUntil: "networkidle2", timeout: 20000 }),
-    page.click("#idBtnSalva"),
-  ]);
-
-  const finalUrl = page.url();
-  const pageContent = await page.content();
-  console.log(`   URL post-salva: ${finalUrl}`);
-
-  if (pageContent.includes("INSERITA CORRETTAMENTE")) {
-    console.log("✅ Necrologio inserido correctamente!");
-  } else {
-    // Log snippet of page for debugging
-    const textContent = await page.evaluate(() => document.body?.innerText?.substring(0, 500) || "");
-    console.error(`❌ Pagina post-submit no contiene 'INSERITA CORRETTAMENTE'. Contenido:\n${textContent}`);
-    throw new Error("Pubblicazione non confermata dal sito — il necrologio potrebbe non essere stato salvato");
+  signal?.throwIfAborted();
+  try {
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: "networkidle2", timeout: 20000 }), page.click("#idBtnSalva"),
+    ]);
+    const content = await page.content();
+    if (!content.includes("INSERITA CORRETTAMENTE")) throw new Error("Conferma assente.");
+  } catch {
+    throw new PublicationUncertainError("Esito dopo Salva non confermato: verificare sul sito prima di riprovare.");
   }
 }

@@ -1,4 +1,5 @@
 import type { NecrologioData } from "./session.js";
+import { visibleName } from "./draft.js";
 
 const TIPOLOGIA_LABELS: Record<string, string> = {
   partecipazione: "Partecipazione",
@@ -58,9 +59,7 @@ export function generateTextPreview(data: NecrologioData): string {
   }
 
   // Nome defunto (sempre presente, centrato e in grassetto) — orden del operador
-  const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
-  const nomeVisualizzato = data.nome_visualizzato
-    || `${capitalize(data.cognome_defunto)} ${capitalize(data.nome_defunto)}`;
+  const nomeVisualizzato = visibleName(data);
   lines.push(`  *${nomeVisualizzato}*`);
 
   // Sottotitolo (età)

@@ -256,6 +256,7 @@ async function apiPost(url, body) {
   try {
     const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : undefined });
     if (r.status === 401) { token = null; localStorage.removeItem('admin_token'); location.reload(); return null; }
+    if (!r.ok) return null;
     return await r.json();
   } catch { return null; }
 }
@@ -264,6 +265,7 @@ async function apiDelete(url) {
   try {
     const r = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
     if (r.status === 401) { token = null; localStorage.removeItem('admin_token'); location.reload(); return null; }
+    if (!r.ok) return null;
     return await r.json();
   } catch { return null; }
 }
@@ -326,11 +328,11 @@ async function loadConfig() {
 async function loadStatus() {
   const s = await apiFetch('/api/status');
   if (!s) return;
-  updateStatus(s.waStatus);
+  updateStatus(s.waStatus, s.waDetail);
   updateUptime(s.uptime);
 }
 
-function updateStatus(status) {
+function updateStatus(status, detail = '') {
   const dot = $('#status-dot');
   const txt = $('#status-text');
   dot.className = 'dot';
@@ -341,11 +343,11 @@ function updateStatus(status) {
     hide($('#qr-box'));
   } else if (status === 'close') {
     dot.classList.add('dot-red');
-    txt.textContent = 'Desconectado';
+    txt.textContent = detail ? 'Desconectado: ' + detail : 'Desconectado';
     txt.className = 'font-medium text-sm text-red-400';
   } else if (status === 'reconnecting') {
     dot.classList.add('dot-yellow');
-    txt.textContent = 'Reconectando...';
+    txt.textContent = detail || 'Reconectando...';
     txt.className = 'font-medium text-sm text-amber-400';
   } else {
     dot.classList.add('dot-yellow');
@@ -395,8 +397,8 @@ function updateSessions(sessions) {
   }
   hide($('#no-sessions'));
   show($('#sessions-table'));
-  const stateColors = { collecting: 'text-blue-400', confirming: 'text-amber-400' };
-  const stateLabels = { collecting: 'Recopilando', confirming: 'Confirmando' };
+  const stateColors = { collecting: 'text-blue-400', confirming: 'text-amber-400', submitting: 'text-amber-400', uncertain: 'text-red-400' };
+  const stateLabels = { collecting: 'Recopilando', confirming: 'Confirmando', submitting: 'Publicando', uncertain: 'Verificar en el sitio' };
   for (const s of sessions) {
     const tr = document.createElement('tr');
     tr.className = 'border-b border-border/50 hover:bg-card-hover transition-colors';
@@ -436,12 +438,14 @@ function updateSessions(sessions) {
 }
 
 async function handleCancelSession(e) {
-  const jid = e.currentTarget.dataset.jid;
+  const button = e.currentTarget;
+  const jid = button.dataset.jid;
   const num = jid.replace(/@.*/, '');
   if (!confirm('Cancelar la sesion de ' + num + '?\nEl usuario recibira un aviso por WhatsApp.')) return;
-  e.currentTarget.disabled = true;
-  await apiPost('/api/sessions/' + encodeURIComponent(jid) + '/cancel');
-  toast('Sesion cancelada', 'success');
+  button.disabled = true;
+  const result = await apiPost('/api/sessions/' + encodeURIComponent(jid) + '/cancel');
+  toast(result?.success ? 'Sesion cancelada' : 'No se pudo cancelar. Revisa el estado.', result?.success ? 'success' : 'error');
+  button.disabled = false;
 }
 
 // --- Numbers (event delegation instead of inline onclick) ---
@@ -501,11 +505,13 @@ function renderNumbers(nums) {
 }
 
 async function handleRemoveNumber(e) {
-  const number = e.currentTarget.dataset.number;
+  const button = e.currentTarget;
+  const number = button.dataset.number;
   if (!confirm('Eliminar el numero ' + number + '?\nYa no podra interactuar con el bot.')) return;
-  e.currentTarget.disabled = true;
-  await apiDelete('/api/numbers/' + number);
-  toast('Numero eliminado', 'success');
+  button.disabled = true;
+  const result = await apiDelete('/api/numbers/' + number);
+  toast(result?.success ? 'Numero eliminado' : 'No se pudo eliminar el numero.', result?.success ? 'success' : 'error');
+  button.disabled = false;
   loadNumbers();
 }
 
@@ -564,13 +570,18 @@ $('#btn-clear-logs').onclick = () => {
 let wsReconnectDelay = 1000;
 
 function connectWS() {
-  if (ws) { try { ws.close(); } catch {} }
+  const previous = ws;
+  ws = null;
+  if (previous) { try { previous.close(); } catch {} }
+  if (!token) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(proto + '://' + location.host + '/ws?token=' + token);
+  const current = new WebSocket(proto + '://' + location.host + '/ws?token=' + token);
+  ws = current;
 
-  ws.onopen = () => { wsReconnectDelay = 1000; };
+  current.onopen = () => { if (ws !== current) return; wsReconnectDelay = 1000; loadStatus(); };
 
-  ws.onmessage = (e) => {
+  current.onmessage = (e) => {
+    if (ws !== current) return;
     try {
       const msg = JSON.parse(e.data);
       switch (msg.type) {
@@ -580,7 +591,7 @@ function connectWS() {
           updateStatus('connecting');
           break;
         case 'wa:status':
-          updateStatus(msg.data.status);
+          updateStatus(msg.data.status, msg.data.detail);
           if (msg.data.status === 'open') { hide($('#qr-box')); toast('WhatsApp conectado', 'success'); }
           if (msg.data.status === 'close') toast('WhatsApp desconectado', 'error');
           break;
@@ -603,12 +614,20 @@ function connectWS() {
     } catch {}
   };
 
-  ws.onclose = () => {
+  current.onclose = (event) => {
+    if (ws !== current || !token) return;
+    if (event.code === 4001) {
+      token = null;
+      localStorage.removeItem('admin_token');
+      location.reload();
+      return;
+    }
     wsReconnectDelay = Math.min(wsReconnectDelay * 1.5, 10000);
-    setTimeout(connectWS, wsReconnectDelay);
+    setTimeout(() => { if (ws === current && token) connectWS(); }, wsReconnectDelay);
   };
 
-  ws.onerror = () => {
+  current.onerror = () => {
+    if (ws !== current) return;
     addLog('error', 'WS', 'Conexion perdida, reconectando...');
   };
 }

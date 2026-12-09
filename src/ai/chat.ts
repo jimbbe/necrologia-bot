@@ -2,172 +2,99 @@ import OpenAI from "openai";
 import { config } from "../config.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import type { NecrologioData } from "../session.js";
-import { getSystemPrompt, NECROLOGIO_COMPLETE_TAG } from "./prompt.js";
+import { validateDraft, applyEdits, type DraftEdit } from "../draft.js";
+import { getSystemPrompt } from "./prompt.js";
+import { FlowError } from "../errors.js";
+import { trace } from "../telemetry.js";
 
-const client = new OpenAI({
-  apiKey: config.XAI_API_KEY,
-  baseURL: "https://api.x.ai/v1",
-});
-
-type ChatMessage = ChatCompletionMessageParam & { role: "user" | "assistant" };
-
-const history = new Map<string, ChatMessage[]>();
-
-function trimHistory(jid: string): void {
-  const messages = history.get(jid);
-  if (!messages) return;
-  while (messages.length > config.MAX_HISTORY) {
-    messages.shift();
-  }
-}
-
-export function clearChatHistory(jid: string): void {
-  history.delete(jid);
-}
-
-function extractJson(text: string): string {
-  let depth = 0;
-  let start = -1;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "{") {
-      if (start === -1) start = i;
-      depth++;
-    } else if (text[i] === "}") {
-      depth--;
-      if (depth === 0 && start !== -1) {
-        return text.substring(start, i + 1);
-      }
-    }
-  }
-  return text;
-}
-
-async function callWithRetry(
-  messages: ChatCompletionMessageParam[],
-  retries = 3,
-  baseDelay = 1000,
-): Promise<string> {
-  for (let attempt = 1; attempt <= retries; attempt++) {
+// Only the SDK retries transient transport failures (at most two HTTP attempts).
+const client = new OpenAI({ apiKey: config.XAI_API_KEY, baseURL: "https://api.x.ai/v1", timeout: 45000, maxRetries: 1,
+  fetch: async (input, init) => {
+    const started = Date.now();
     try {
-      const response = await client.chat.completions.create({
-        model: config.AI_MODEL,
-        messages,
-      });
-      const content = response.choices[0]?.message?.content ?? "Non sono riuscito a generare una risposta.";
-      const usage = response.usage;
-      if (usage) {
-        console.log(`   AI tokens: prompt=${usage.prompt_tokens}, completion=${usage.completion_tokens}, total=${usage.total_tokens}`);
-      }
-      return content;
-    } catch (error) {
-      if (attempt === retries) throw error;
-      const delay = baseDelay * Math.pow(2, attempt - 1);
-      console.warn(
-        `⚠️ Errore API xAI (tentativo ${attempt}/${retries}), retry in ${delay}ms...`,
-        error instanceof Error ? error.message : error,
-      );
-      await new Promise((r) => setTimeout(r, delay));
-    }
-  }
-  throw new Error("Unreachable");
-}
-
-// Re-query the AI when validation detects missing fields
-async function askAiForMissing(jid: string, messages: ChatMessage[], instruction: string): Promise<string> {
-  console.log(`🔄 Re-query AI por campos faltantes: ${instruction.substring(0, 100)}`);
-
-  // Add a system-like correction as a user message so the AI knows what to ask
-  messages.push({ role: "user", content: `[SISTEMA: ${instruction}]` });
-  trimHistory(jid);
-
-  const fullMessages: ChatCompletionMessageParam[] = [
-    { role: "system", content: getSystemPrompt() },
-    ...messages,
-  ];
-
-  const reply = await callWithRetry(fullMessages);
-  console.log(`🔄 AI re-query response: ${reply.length} chars`);
-
-  messages.push({ role: "assistant", content: reply });
-  trimHistory(jid);
-
-  // Return as string (text response to user), session stays in "collecting"
-  return reply;
-}
-
-export async function chat(jid: string, message: string): Promise<string | NecrologioData> {
-  if (!history.has(jid)) {
-    history.set(jid, []);
-  }
-  const messages = history.get(jid)!;
-
-  messages.push({ role: "user", content: message });
-  trimHistory(jid);
-
-  // System prompt sent with every request for consistency
-  const fullMessages: ChatCompletionMessageParam[] = [
-    { role: "system", content: getSystemPrompt() },
-    ...messages,
-  ];
-
-  console.log(`🤖 AI request: modelo=${config.AI_MODEL}, historial=${messages.length} msgs, jid=${jid}`);
-  const reply = await callWithRetry(fullMessages);
-  console.log(`🤖 AI response: ${reply.length} chars, contiene_tag=${reply.includes(NECROLOGIO_COMPLETE_TAG)}`);
-
-  messages.push({ role: "assistant", content: reply });
-  trimHistory(jid);
-
-  if (reply.includes(NECROLOGIO_COMPLETE_TAG)) {
-    const afterTag = reply.substring(reply.indexOf(NECROLOGIO_COMPLETE_TAG) + NECROLOGIO_COMPLETE_TAG.length).trim();
-    const jsonStr = extractJson(afterTag);
-    try {
-      const data: NecrologioData = JSON.parse(jsonStr);
-
-      if (!data.cognome_defunto || !data.nome_defunto || !data.tipologia) {
-        console.error("⚠️ Dati incompleti nel JSON:", JSON.stringify(data));
-        return await askAiForMissing(jid, messages, "Mancano dati fondamentali: cognome, nome o tipologia. Chiedi all'operatore.");
-      }
-
-      // Validar campos obligatorios por tipología
-      const missing: string[] = [];
-      if (data.tipologia === "annuncio_famiglia") {
-        if (!data.comune_nascita) missing.push("comune di nascita");
-        if (!data.comune_morte) missing.push("comune di morte");
-        if (!data.data_morte) missing.push("data di morte");
-      }
-      if (data.tipologia === "anniversario") {
-        if (!data.data_morte) missing.push("data di morte");
-        if (!data.data_anniversario) missing.push("data dell'anniversario");
-        if (!data.titolo_necrologio) missing.push("titolo del necrologio");
-      }
-      if (data.tipologia === "ringraziamento-trigesimo") {
-        if (!data.titolo_necrologio) missing.push("titolo del necrologio");
-      }
-      if (missing.length > 0) {
-        console.error(`⚠️ Campi obbligatori mancanti per ${data.tipologia}: ${missing.join(", ")}`);
-        return await askAiForMissing(jid, messages, `Il JSON che hai generato è incompleto per ${data.tipologia}. Mancano: ${missing.join(", ")}. Chiedi questi dati all'operatore in modo naturale, senza menzionare JSON o campi tecnici.`);
-      }
-
-      // Sanitize: solo primera letra mayúscula por palabra, nunca TODO MAYÚSCULAS
-      const capitalizeName = (s: string) =>
-        s.split(" ").map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(" ");
-
-      data.cognome_defunto = capitalizeName(data.cognome_defunto);
-      data.nome_defunto = capitalizeName(data.nome_defunto);
-      if (data.nome_visualizzato) {
-        data.nome_visualizzato = capitalizeName(data.nome_visualizzato);
-      }
-
-      console.log("\n📋 NECROLOGIO COMPLETO:");
-      console.log(JSON.stringify(data, null, 2));
-      console.log("");
-      history.delete(jid);
-      return data;
+      const response = await fetch(input, init);
+      trace("ai.http", { durationMs: Date.now() - started, statusCode: response.status, outcome: response.ok ? "ok" : "failed" });
+      return response;
     } catch {
-      console.error("⚠️ Error parseando JSON del necrologio:", jsonStr.substring(0, 200));
-      return await askAiForMissing(jid, messages, "Il JSON che hai generato non è valido (errore di parsing). Mostra di nuovo il riepilogo all'operatore e chiedi conferma. Quando conferma, genera il JSON correttamente.");
+      trace("ai.http", { durationMs: Date.now() - started, outcome: "failed", reason: init?.signal?.aborted ? "aborted" : "api_error" });
+      throw new FlowError(init?.signal?.aborted ? "aborted" : "api_error", "Trasporto IA non disponibile.");
+    }
+  } });
+const history = new Map<string, ChatCompletionMessageParam[]>();
+export type AiResponse = { action: "ask"; text: string } | { action: "draft"; data: NecrologioData }
+  | { action: "edit"; operations: DraftEdit[] } | { action: "show" };
+export interface ChatContext { sources: readonly string[]; draft: NecrologioData | null; hasPhoto?: boolean; signal: AbortSignal }
+
+export function clearChatHistory(jid: string): void { history.delete(jid); }
+
+export function parseAiResponse(reply: string): AiResponse {
+  const raw = JSON.parse(reply.replace(/^\s*```(?:json)?\s*/i, "").replace(/\s*```\s*$/, ""));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Risposta non valida.");
+  if (raw.action === "draft") return { action: "draft", data: validateDraft(raw.data) };
+  if (raw.action === "show") return { action: "show" };
+  if (raw.action === "ask" && typeof raw.text === "string" && raw.text.trim() && raw.text.length <= 1500
+    && !/NECROLOGIO_COMPLETO|"action"\s*:/.test(raw.text)) return { action: "ask", text: raw.text };
+  if (raw.action === "edit" && Array.isArray(raw.operations) && raw.operations.length > 0 && raw.operations.length <= 8) {
+    return { action: "edit", operations: raw.operations };
+  }
+  throw new Error("Formato della risposta non valido.");
+}
+
+export async function chat(jid: string, message: string, context: ChatContext): Promise<AiResponse> {
+  const mode = context.draft ? "edit" : "create";
+  const turns = [...(history.get(jid) || []), { role: "user" as const, content: message }]
+    .slice(-Math.max(2, config.MAX_HISTORY));
+  const messages: ChatCompletionMessageParam[] = [
+    { role: "system", content: getSystemPrompt() },
+    { role: "user", content: JSON.stringify({ mode, receivedMessages: context.sources, currentDraft: context.draft, hasPhoto: !!context.hasPhoto }) },
+    ...turns,
+  ];
+  // A single bounded repair for malformed/incomplete output. Both responses use the same validator.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    context.signal.throwIfAborted();
+    const started = Date.now();
+    trace("ai.request", { mode, hasDraft: !!context.draft, hasPhoto: !!context.hasPhoto, attempt: attempt + 1, model: config.AI_MODEL, sourceCount: context.sources.length,
+      sourceChars: context.sources.reduce((count, source) => count + source.length, 0) });
+    let response;
+    try {
+      response = await client.chat.completions.create({ model: config.AI_MODEL, messages }, { signal: context.signal });
+    } catch (error) {
+      const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : undefined;
+      const reason = context.signal.aborted ? "aborted" : "api_error";
+      trace("ai.error", { attempt: attempt + 1, durationMs: Date.now() - started, statusCode: status, reason, outcome: "failed" });
+      throw new FlowError(reason, "Il servizio IA non è disponibile. La bozza è conservata.");
+    }
+    trace("ai.response", { attempt: attempt + 1, durationMs: Date.now() - started, model: response.model,
+      inputTokens: response.usage?.prompt_tokens, outputTokens: response.usage?.completion_tokens,
+      totalTokens: response.usage?.total_tokens, cachedTokens: response.usage?.prompt_tokens_details?.cached_tokens,
+      reasoningTokens: response.usage?.completion_tokens_details?.reasoning_tokens });
+    context.signal.throwIfAborted();
+    const reply = response.choices[0]?.message?.content || "";
+    const validationStarted = Date.now();
+    try {
+      const result = parseAiResponse(reply);
+      if (result.action === "draft") {
+        if (context.draft) throw new FlowError("full_redraft", "Usa operazioni puntuali, non una nuova bozza.");
+        result.data = validateDraft(result.data);
+      }
+      if (result.action === "edit") {
+        if (!context.draft) throw new FlowError("invalid_operation", "Manca la bozza da modificare.");
+        applyEdits(context.draft, result.operations, message, "proposal");
+      }
+      if (result.action === "show" && !context.draft) throw new FlowError("invalid_operation", "Non esiste ancora una bozza da mostrare.");
+      trace("ai.validation", { mode, hasDraft: !!context.draft, attempt: attempt + 1, action: result.action, outcome: "ok", durationMs: Date.now() - validationStarted });
+      history.set(jid, [...turns, { role: "assistant" as const, content: reply }].slice(-Math.max(2, config.MAX_HISTORY)));
+      return result;
+    } catch (error) {
+      const reason = error instanceof FlowError ? error.reason : "invalid_response";
+      const details = error instanceof FlowError ? { field: error.field, rule: error.rule } : {};
+      trace("ai.validation", { mode, hasDraft: !!context.draft, ...details, attempt: attempt + 1, outcome: "failed", reason, durationMs: Date.now() - validationStarted });
+      if (attempt) throw new FlowError(reason, "Non ho potuto interpretare la modifica. La bozza precedente è conservata.");
+      messages.push({ role: "assistant", content: reply }, { role: "user", content:
+        `Formato o operazione non validi (${reason}). Dettagli: ${JSON.stringify(details)}. Modalità ${mode}. Correggi il formato del campo indicato usando i valori del contratto; non chiedere di nuovo dati o preferenze già forniti. ${context.draft
+          ? "La bozza corrente è nei dati: correggi solo l'operazione richiesta, oppure rispondi naturalmente per chiarire."
+          : "Non esiste ancora una bozza: prepara l'annuncio dai dati della conversazione; se manca un dato chiedi quello, non chiedere quale modifica fare."} Non cambiare dati non richiesti. Rispondi con il contratto JSON.` });
     }
   }
-
-  return reply;
+  throw new Error("Risposta non valida.");
 }

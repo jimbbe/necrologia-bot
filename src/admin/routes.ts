@@ -11,7 +11,8 @@ const startTime = Date.now();
 
 // Track WA status in memory (updated by ws.ts event listeners)
 let waStatus: string = "connecting";
-export function setWaStatus(s: string): void { waStatus = s; }
+let waDetail = "";
+export function setWaStatus(s: string, detail = ""): void { waStatus = s; waDetail = detail; }
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -62,6 +63,7 @@ export function createRouter(): Router {
   router.get("/status", (_req: Request, res: Response) => {
     res.json({
       waStatus,
+      waDetail,
       sessions: getAllSessionsSnapshot().length,
       uptime: Math.floor((Date.now() - startTime) / 1000),
     });

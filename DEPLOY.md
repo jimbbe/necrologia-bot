@@ -48,7 +48,7 @@ La imagen `jimbe01/necrologia-bot:3.0.0` se publica en Docker Hub mediante GitHu
 - Agregar números autorizados a la lista de permitidos. Si está vacía, el bot queda bloqueado.
 - Verificar el healthcheck: el endpoint real de la app es `/api/health`.
 
-> Si Hostinger sigue mostrando un error viejo de `Caddyfile`, borrá el deployment/stack y crealo de nuevo desde GitHub. A veces conserva estado/cache de montajes anteriores.
+> Si aparece un error de `Caddyfile`, inspeccioná el Compose efectivo y los montajes. No borres stacks ni recrees servicios compartidos. En la VPS existente, conservar el Compose real y operar solo `app` con los mismos archivos y overrides verificados.
 
 > Nota importante: si `docker-compose.yml` apunta el healthcheck a `/health`, el contenedor puede quedar `unhealthy` aunque la app esté corriendo. Cambiarlo a `/api/health` antes del deploy productivo.
 
@@ -178,7 +178,7 @@ Ante un `docker compose down && docker compose up -d`, la sesión de WhatsApp se
 |---------|----------------|----------|
 | Contenedor en estado `unhealthy` | Healthcheck apuntando a `/health` o `ADMIN_PASSWORD` ausente | Usar `/api/health`, configurar `ADMIN_PASSWORD` y revisar `docker compose logs` |
 | `XAI_API_KEY is required` en logs | Variable ausente en Hostinger Docker Manager | Cargar `XAI_API_KEY` y reiniciar |
-| `Bad MAC` en logs de WhatsApp | Sesión Signal desincronizada | `rm -rf data/auth/`, reiniciar y reescanear QR |
+| `Bad MAC` en logs de WhatsApp | Requiere diagnóstico de la sesión y de posibles clientes simultáneos | Conservar auth, comprobar exclusividad del cliente y respaldar antes de considerar una nueva vinculación |
 | Bot no responde a mensajes | Número bloqueado por la lista de permitidos o sesión caída | Revisar panel admin y lista de permitidos |
 | Bot bloqueado al arrancar | Lista de permitidos vacía | Agregar al menos un número autorizado |
 | Puppeteer falla al abrir Chromium | Falta memoria o dependencia del sistema | Usar la imagen Docker del repo y una VPS de 2 GB RAM |

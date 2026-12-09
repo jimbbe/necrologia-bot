@@ -6,6 +6,7 @@ WORKDIR /app
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 
 COPY package.json package-lock.json ./
+COPY patches ./patches
 RUN npm ci
 
 COPY tsconfig.json ./
@@ -63,6 +64,7 @@ ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 WORKDIR /app
 
 COPY package.json package-lock.json ./
+COPY patches ./patches
 RUN npm ci --omit=dev
 
 COPY --from=build /app/dist ./dist

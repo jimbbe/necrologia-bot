@@ -1,5 +1,7 @@
 # Revisión de código y propuesta mínima para el flujo de texto
 
+Este informe describe el estado anterior al arreglo editorial. Las reproducciones originales están en el commit `252ad98`; el script histórico fue reemplazado por pruebas de regresión en `test/`. La implementación y las comprobaciones posteriores se registran en `docs/TEXT-FIDELITY-2026-12-07.md`.
+
 Fecha: 7 de diciembre de 2026. Aplicación personal, un usuario. Revisión del checkout `d7f6a723de4c7254239fbecc6c8e4a187b1261ed`, rama `fix/whatsapp-reconnect-20261206`. La candidata documentada contiene el código de aplicación de `9611dcc`; los commits posteriores previos a esta revisión son operativos o documentales.
 
 ## Resultado y alcance

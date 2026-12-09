@@ -59,6 +59,23 @@ export function parseRetryLine(line) {
   return safe;
 }
 
+export function parseConnectionLine(line) {
+  let raw;
+  try { raw = JSON.parse(line.replace(/^\d{4}-\d\d-\d\dT\S+\s+/, '')); } catch { return null; }
+  if (!raw || raw.event !== 'wa.connection' || raw.schema !== 1 || !uuid.test(raw.connectionRunId || '') ||
+    !['connecting', 'closed', 'retry_scheduled', 'open', 'stopped', 'manual_reconnect', 'manual_new_qr',
+      'credentials_saved', 'credentials_failed'].includes(raw.stage)) return null;
+  const safe = { event: 'wa.connection', connectionRunId: raw.connectionRunId, stage: raw.stage };
+  if (typeof raw.at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(raw.at)) safe.at = raw.at;
+  for (const key of ['generation', 'retryAttempt', 'code', 'delayMs', 'downtimeMs']) {
+    if (typeof raw[key] === 'number' && Number.isFinite(raw[key]) && raw[key] >= 0) safe[key] = raw[key];
+  }
+  if (['unknown', 'conflict', 'replaced', 'restart required', 'bad-session', 'not-authorized', 'logged-out',
+    'timeout', 'device_removed', 'logged_out', 'terminal', 'version_rejected', 'invalid_version'].includes(raw.reason)) safe.reason = raw.reason;
+  if (typeof raw.authPreserved === 'boolean') safe.authPreserved = raw.authPreserved;
+  return safe;
+}
+
 const bump = (map, key) => { map[key] = (map[key] || 0) + 1; };
 const percentile = (values, fraction) => values.length ? [...values].sort((a, b) => a - b)[Math.ceil(values.length * fraction) - 1] : null;
 export function summarizeFlow(events) {
@@ -98,7 +115,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const events = [], transportEvents = [];
     let truncated = false;
     for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {
-      const retry = !target && parseRetryLine(line);
+      const retry = !target && (parseRetryLine(line) || parseConnectionLine(line));
       if (retry) {
         if (transportEvents.length < 100000) transportEvents.push(retry); else truncated = true;
         continue;
@@ -115,6 +132,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         limited: transportEvents.filter(e => e.outcome === 'limit').length,
         serverCodes: transportEvents.filter(e => e.outcome === 'failed').reduce((codes, event) => {
           bump(codes, String(event.serverCode ?? event.networkCode ?? 'unknown')); return codes;
-        }, {}) } }, null, 2));
+        }, {}),
+        connection: { closes: transportEvents.filter(e => e.event === 'wa.connection' && e.stage === 'closed').length,
+          reconnectsScheduled: transportEvents.filter(e => e.stage === 'retry_scheduled').length,
+          opens: transportEvents.filter(e => e.event === 'wa.connection' && e.stage === 'open').length,
+          stopped: transportEvents.filter(e => e.stage === 'stopped').length,
+          credentialWriteFailures: transportEvents.filter(e => e.stage === 'credentials_failed').length,
+          closeCodes: transportEvents.filter(e => e.event === 'wa.connection' && e.stage === 'closed').reduce((codes, event) => {
+            bump(codes, String(event.code ?? 'unknown')); return codes;
+          }, {}) } } }, null, 2));
   }
 }

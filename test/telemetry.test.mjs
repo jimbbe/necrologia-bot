@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sourceHarness } from './source-harness.mjs';
-import { parseFlowLine, summarizeFlow } from '../scripts/summarize-flow.mjs';
+import { parseFlowLine, parseConnectionLine, summarizeFlow } from '../scripts/summarize-flow.mjs';
 
 test('telemetry rejects arbitrary fields, raw error objects and untrusted model labels at runtime', async () => {
   const logs = [];
@@ -48,4 +48,19 @@ test('summary filters non-flow logs and reports tokens, retry attempts, latency,
   assert.equal(result.reasons['ai.validation:ambiguous'], 1);
   assert.deepEqual(result.incompleteTraceIds, [second]);
   assert.ok(!JSON.stringify(events).includes('SECRET'));
+});
+
+test('connection log reader retains recovery codes and timing without auth or raw errors', () => {
+  const line = JSON.stringify({ event: 'wa.connection', schema: 1,
+    connectionRunId: '12345678-1234-4234-8234-123456789012', stage: 'closed', code: 500,
+    generation: 2, retryAttempt: 1, downtimeMs: 5000, authPreserved: true,
+    reason: 'PRIVATE_JID', error: { message: 'PRIVATE_MESSAGE' }, auth: 'SECRET' });
+  const value = parseConnectionLine('2026-12-09T12:00:00.123Z ' + line);
+  assert.equal(value.code, 500);
+  assert.equal(value.downtimeMs, 5000);
+  assert.equal(value.authPreserved, true);
+  assert.equal(value.reason, undefined);
+  assert.ok(!JSON.stringify(value).includes('PRIVATE'));
+  assert.ok(!JSON.stringify(value).includes('SECRET'));
+  assert.equal(parseConnectionLine(line.replace('wa.connection', 'untrusted')), null);
 });

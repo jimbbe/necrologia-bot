@@ -61,7 +61,7 @@ export function setupWebSocket(server: Server): void {
   });
 
   bus.on("wa:status", (status, detail) => {
-    setWaStatus(status);
+    setWaStatus(status, detail);
     broadcast("wa:status", { status, detail });
   });
 

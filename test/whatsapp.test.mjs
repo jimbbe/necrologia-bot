@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import * as nodeModule from "node:module";
+import { randomUUID } from "node:crypto";
 
 const source = await fs.readFile(new URL("../src/whatsapp.ts", import.meta.url), "utf8");
 const javascript = nodeModule.stripTypeScriptTypes
@@ -31,12 +32,14 @@ async function harness(options = {}) {
   const deleted = [];
   const requests = [];
   const saved = [];
+  const metrics = [];
   let timerId = 0;
   let authLoads = 0;
+  const persistedAuth = { creds: { registered: true, testSecret: "PRIVATE_AUTH" } };
   const context = vm.createContext({
     Buffer, AbortSignal, Error, TypeError, Promise,
     process: { cwd: () => "/isolated-test", env: { WA_VERSION: options.override || "" } },
-    console: { log() {}, warn() {}, error() {} },
+    console: { log(line) { try { metrics.push(JSON.parse(line)); } catch {} }, warn() {}, error() {} },
     setInterval: () => ++timerId,
     setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -82,15 +85,17 @@ async function harness(options = {}) {
     return socket;
   };
   const modules = {
+    "node:crypto": { randomUUID },
     "@whiskeysockets/baileys": {
       default: makeSocket,
       useMultiFileAuthState: async () => {
         authLoads++;
         if (options.authGate) await options.authGate.promise;
         return {
-          state: { creds: {} },
+          state: persistedAuth,
           saveCreds: async () => {
             if (options.saveGate) await options.saveGate.promise;
+            if (options.saveFails) throw new Error("PRIVATE_CREDENTIAL_WRITE_FAILURE");
             saved.push("saved");
           },
         };
@@ -124,7 +129,7 @@ async function harness(options = {}) {
   });
   await module.evaluate();
   return {
-    api: module.namespace, timers, sockets, events, deleted, requests, saved,
+    api: module.namespace, timers, sockets, events, deleted, requests, saved, metrics,
     get authLoads() { return authLoads; },
     get live() { return sockets.filter((s) => !s.closed).length; },
     get delays() { return [...timers.values()].map((t) => t.ms); },
@@ -247,7 +252,7 @@ test("three consecutive 405 rejections stop retries and preserve auth", async ()
 });
 
 test("logout, conflict and terminal errors stop without deleting credentials", async () => {
-  for (const code of [401, 403, 411, 440, 500]) {
+  for (const code of [401, 403, 411, 440]) {
     const h = await harness();
     await h.api.startWhatsApp(() => {});
     await h.sockets[0].close(code);
@@ -375,4 +380,62 @@ test("concurrent starts both handle a failed initialization without rejected pro
   assert.equal(h.requests.length, 1);
   assert.equal(h.sockets.length, 0);
   assert.deepEqual(h.delays, [3000]);
+});
+
+test("500 after an idle connection reconnects with saved auth and receives the next message", async () => {
+  const received = [];
+  let notifications = 0;
+  const h = await harness();
+  h.api.setConnectionErrorCallback(async () => { notifications++; });
+  await h.api.startWhatsApp((_jid, text) => received.push(text));
+  const auth = h.sockets[0].config.auth;
+  await h.sockets[0].open();
+  await h.fire(30000);
+  await h.sockets[0].close(500);
+  assert.deepEqual(h.delays, [3000]);
+  await h.fire(3000);
+  assert.equal(h.sockets[1].config.auth, auth);
+  await h.sockets[1].open();
+  await h.sockets[1].ev.emit("messages.upsert", {
+    messages: [{ key: { remoteJid: "private@s.whatsapp.net", id: "next" }, message: { conversation: "PRIVATE_TEXT" } }],
+  });
+  assert.deepEqual(received, ["PRIVATE_TEXT"]);
+  assert.equal(h.deleted.length, 0);
+  assert.equal(notifications, 0, "transient recovery must preserve active conversations");
+  assert.ok(h.metrics.some(m => m.stage === "closed" && m.code === 500));
+  assert.ok(h.metrics.some(m => m.stage === "retry_scheduled" && m.delayMs === 3000));
+  assert.ok(h.metrics.some(m => m.stage === "open" && m.generation === 2 && m.downtimeMs >= 0));
+  assert.equal(new Set(h.metrics.map(m => m.connectionRunId)).size, 1);
+  assert.ok(!JSON.stringify(h.metrics).includes("PRIVATE"));
+});
+
+test("repeated 500 errors keep one pending reconnect and cap retries at once per minute", async () => {
+  const h = await harness();
+  await h.api.startWhatsApp(() => {});
+  const delays = [3000, 10000, 30000, 60000, 60000, 60000];
+  for (const delay of delays) {
+    await h.sockets.at(-1).close(500);
+    assert.deepEqual(h.delays, [delay]);
+    await h.fire(delay);
+    assert.equal(h.live, 1);
+  }
+  assert.equal(h.deleted.length, 0);
+  assert.equal(h.metrics.filter(m => m.stage === "stopped").length, 0);
+  await h.sockets.at(-1).open();
+  await h.fire(30000);
+  await h.sockets.at(-1).close(500);
+  assert.deepEqual(h.delays, [3000], "stable recovery resets backoff");
+});
+
+test("connection metrics discard arbitrary stream reasons and credential write errors", async () => {
+  const h = await harness({ saveFails: true });
+  await h.api.startWhatsApp(() => {});
+  await h.sockets[0].ev.emit("creds.update", {});
+  await tick();
+  await h.sockets[0].ev.emit("connection.update", { connection: "close", lastDisconnect: { error: {
+    output: { statusCode: 500 }, message: "PRIVATE_MESSAGE", data: { content: [{ tag: "PRIVATE_JID" }] },
+  } } });
+  assert.ok(h.metrics.some(m => m.stage === "credentials_failed"));
+  assert.equal(h.metrics.find(m => m.stage === "closed").reason, "unknown");
+  assert.ok(!JSON.stringify(h.metrics).includes("PRIVATE"));
 });

@@ -9,6 +9,7 @@ import qrcode from "qrcode-terminal";
 import { Boom } from "@hapi/boom";
 import path from "path";
 import fs from "fs";
+import { randomUUID } from "node:crypto";
 import { transcribeAudio } from "./transcribe.js";
 import { bus } from "./events.js";
 import { checkAllowed } from "./whitelist.js";
@@ -91,7 +92,7 @@ function handleDecryptError(msg: string): void {
     lastDecryptThresholdAlertTime = now;
     console.error(
       `🔴 Demasiados errores de decriptación relevantes (${decryptErrorCount}/${DECRYPT_ERROR_THRESHOLD}). ` +
-      "No se borrará la sesión automáticamente. Si el bot deja de funcionar, usá Reconectar o Nuevo QR manualmente."
+      "No se borrará la sesión automáticamente. Si el bot deja de funcionar, revisá el estado y usá Reconectar conservando las credenciales."
     );
   }
 }
@@ -124,6 +125,34 @@ const credentialWrites = new Set<Promise<void>>();
 const VERSION_URL =
   "https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/baileys-version.json";
 const RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 60_000];
+const connectionRunId = randomUUID();
+let outageStartedAt: number | null = null;
+
+type ConnectionStage = "connecting" | "closed" | "retry_scheduled" | "open" | "stopped" |
+  "manual_reconnect" | "manual_new_qr" | "credentials_saved" | "credentials_failed";
+function connectionMetric(stage: ConnectionStage, metrics: {
+  code?: number; reason?: string; delayMs?: number; downtimeMs?: number;
+} = {}): void {
+  // Only numeric codes and our own labels; never serialize a Boom/node/auth object.
+  const safe: Record<string, number | string> = {};
+  for (const key of ["code", "delayMs", "downtimeMs"] as const) {
+    const value = metrics[key];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) safe[key] = value;
+  }
+  if (["unknown", "conflict", "replaced", "restart required", "bad-session", "not-authorized",
+    "logged-out", "timeout", "device_removed", "logged_out", "terminal", "version_rejected",
+    "invalid_version"].includes(metrics.reason || "")) safe.reason = metrics.reason!;
+  console.log(JSON.stringify({ event: "wa.connection", schema: 1, at: new Date().toISOString(),
+    connectionRunId, generation, stage, retryAttempt, authPreserved: stage !== "manual_new_qr", ...safe }));
+}
+
+function safeDisconnectReason(error: Boom | undefined): string {
+  const data = error?.data;
+  const tag = Array.isArray(data?.content) ? data.content.find((child: any) => typeof child?.tag === "string")?.tag : undefined;
+  const value = typeof data?.reason === "string" ? data.reason : tag;
+  return ["conflict", "replaced", "restart required", "bad-session", "not-authorized",
+    "logged-out", "timeout", "device_removed"].includes(value) ? value : "unknown";
+}
 
 export type OnMessageCallback = (
   jid: string,
@@ -177,6 +206,7 @@ function scheduleReconnect(onMessage: OnMessageCallback, delayMs?: number): void
   if (stopped || reconnectTimer) return;
   const delay = delayMs ?? RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)]!;
   retryAttempt++;
+  connectionMetric("retry_scheduled", { delayMs: delay });
   const scheduledGeneration = generation;
   console.log("🔄 Reconectando en " + delay / 1000 + "s (intento " + retryAttempt + ")");
   bus.emit("wa:status", "reconnecting", "Reintento " + retryAttempt + " en " + delay / 1000 + "s");
@@ -196,6 +226,7 @@ export async function startWhatsApp(onMessage: OnMessageCallback): Promise<void>
 
   const attemptGeneration = ++generation;
   connectionState = "connecting";
+  connectionMetric("connecting");
   bus.emit("wa:status", "connecting");
   const task = (async () => {
     await Promise.allSettled([...credentialWrites]);
@@ -216,7 +247,11 @@ export async function startWhatsApp(onMessage: OnMessageCallback): Promise<void>
     socket.ev.on("creds.update", () => {
       if (stopped || generation !== attemptGeneration) return;
       const writing = saveCreds()
-        .catch((error: unknown) => console.error("❌ Error guardando credenciales WA:", error))
+        .then(() => connectionMetric("credentials_saved"))
+        .catch(() => {
+          connectionMetric("credentials_failed");
+          console.error("Error guardando credenciales WA; revisar almacenamiento antes de volver a vincular.");
+        })
         .finally(() => credentialWrites.delete(writing));
       credentialWrites.add(writing);
     });
@@ -238,6 +273,8 @@ export async function startWhatsApp(onMessage: OnMessageCallback): Promise<void>
         console.log("⚠️ Conexión cerrada (código: " + statusCode + ", error: " + errorMsg + ", reason: " + (reason ?? "-") + ")");
         sock = null;
         connectionState = "close";
+        outageStartedAt ??= Date.now();
+        connectionMetric("closed", { code: statusCode, reason: safeDisconnectReason(error) });
         cancelStableTimer();
         bus.emit("wa:status", "close", "code=" + statusCode + " " + errorMsg);
 
@@ -245,10 +282,11 @@ export async function startWhatsApp(onMessage: OnMessageCallback): Promise<void>
           statusCode === DisconnectReason.loggedOut ||
           statusCode === DisconnectReason.connectionReplaced ||
           statusCode === DisconnectReason.forbidden ||
-          statusCode === DisconnectReason.multideviceMismatch ||
-          statusCode === DisconnectReason.badSession
+          statusCode === DisconnectReason.multideviceMismatch
         ) {
           stopped = true;
+          connectionMetric("stopped", { code: statusCode,
+            reason: statusCode === DisconnectReason.loggedOut ? "logged_out" : "terminal" });
           const detail = statusCode === DisconnectReason.loggedOut
             ? "Sesión desvinculada. Usá Nuevo QR para volver a vincular; se conserva auth."
             : "Conexión detenida (code=" + statusCode + "). Revisá el motivo antes de Reconectar.";
@@ -265,17 +303,22 @@ export async function startWhatsApp(onMessage: OnMessageCallback): Promise<void>
           versionRejections++;
           if (versionRejections >= 3) {
             stopped = true;
+            connectionMetric("stopped", { code: statusCode, reason: "version_rejected" });
             const detail = "WhatsApp rechazó la conexión 3 veces (405). Revisá compatibilidad; no se borró auth.";
             console.error("❌ " + detail);
             bus.emit("wa:status", "close", detail);
             return;
           }
         }
+        // Baileys also maps unknown stream errors to badSession (500). Reuse the
+        // saved auth and retry with capped backoff instead of stopping forever.
         scheduleReconnect(onMessage, statusCode === DisconnectReason.restartRequired ? 1_000 : undefined);
       }
 
       if (connection === "open") {
         connectionState = "open";
+        connectionMetric("open", { downtimeMs: outageStartedAt === null ? 0 : Date.now() - outageStartedAt });
+        outageStartedAt = null;
         console.log("✅ Conectado a WhatsApp");
         decryptErrorCount = 0;
         bus.emit("wa:status", "open");
@@ -381,6 +424,7 @@ export async function startWhatsApp(onMessage: OnMessageCallback): Promise<void>
     bus.emit("wa:status", "close", detail);
     if (error instanceof VersionConfigurationError) {
       stopped = true;
+      connectionMetric("stopped", { reason: "invalid_version" });
     } else {
       scheduleReconnect(onMessage);
     }
@@ -440,6 +484,7 @@ export async function sendMessage(jid: string, text: string): Promise<boolean> {
 
 export function forceReconnect(): Promise<void> {
   return runManual(async () => {
+    connectionMetric("manual_reconnect");
     await closeCurrentConnection();
     retryAttempt = 0;
     versionRejections = 0;
@@ -453,6 +498,7 @@ export function forceNewQR(): Promise<void> {
   return runManual(async () => {
     await closeCurrentConnection();
     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    connectionMetric("manual_new_qr");
     retryAttempt = 0;
     versionRejections = 0;
     cachedVersion = null;

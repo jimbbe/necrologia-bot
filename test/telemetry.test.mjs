@@ -3,6 +3,22 @@ import assert from 'node:assert/strict';
 import { sourceHarness } from './source-harness.mjs';
 import { parseFlowLine, parseConnectionLine, summarizeFlow } from '../scripts/summarize-flow.mjs';
 
+test('photo and field-validation metrics survive filtering without arbitrary values or rules', async () => {
+  const logs = [];
+  const { api } = await sourceHarness('telemetry.ts', {}, { console: { log: line => logs.push(JSON.parse(line)) } });
+  api.withTrace(() => {
+    api.trace('photo.received', { hasPhoto: true, revision: 3, raw: 'PRIVATE' });
+    api.trace('draft.validation', { field: 'foto_colonne', rule: 'columns', outcome: 'failed', reason: 'invalid_draft', value: 'PRIVATE' });
+    api.trace('draft.validation', { field: 'PRIVATE', rule: 'PRIVATE' });
+  });
+  const events = logs.map(e => parseFlowLine(JSON.stringify(e)));
+  assert.equal(events[0].hasPhoto, true);
+  assert.equal(events[1].field, 'foto_colonne');
+  assert.equal(events[1].rule, 'columns');
+  assert.ok(!JSON.stringify(logs).includes('PRIVATE'));
+  assert.ok(!JSON.stringify(events).includes('PRIVATE'));
+});
+
 test('telemetry rejects arbitrary fields, raw error objects and untrusted model labels at runtime', async () => {
   const logs = [];
   const { api } = await sourceHarness('telemetry.ts', {}, { console: { log: line => logs.push(JSON.parse(line)) } });

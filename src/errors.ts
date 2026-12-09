@@ -5,7 +5,11 @@ export type FailureReason = "invalid_draft" | "required_field" | "source_missing
 
 export class FlowError extends Error {
   readonly reason: FailureReason;
-  constructor(reason: FailureReason, message: string) { super(message); this.reason = reason; }
+  readonly field?: string;
+  readonly rule?: string;
+  constructor(reason: FailureReason, message: string, details: { field?: string; rule?: string } = {}) {
+    super(message); this.reason = reason; this.field = details.field; this.rule = details.rule;
+  }
 }
 
 // Never expose/log an arbitrary SDK error message: it may contain request contents.

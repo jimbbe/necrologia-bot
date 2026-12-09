@@ -28,38 +28,63 @@ export function visibleName(data: NecrologioData): string {
   return data.nome_visualizzato;
 }
 
+// Only presentation metadata is canonicalized. Announcement text stays literal.
+function visualValue(field: string, value: unknown): unknown {
+  if (!["simbolo", "foto_tipo", "foto_colonne"].includes(field)) return value;
+  if (value === null) return field === "foto_colonne" ? undefined : "";
+  if (typeof value !== "string") return value;
+  const label = value.trim().toLocaleLowerCase("it");
+  if (field === "foto_colonne") return label === "1" ? 1 : label === "2" ? 2 : value;
+  if (["", "nessuno", "nessuna", "none"].includes(label)) return "";
+  if (field === "foto_tipo") {
+    if (["colore", "colori", "a colori", "color"].includes(label)) return "colore";
+    if (["bn", "b/n", "bianco e nero"].includes(label)) return "bn";
+  }
+  if (field === "simbolo" && ["croce_cristiana", "croce_david"].includes(label)) return label;
+  return value;
+}
+
+function invalidField(field: string, rule: string, reason: "invalid_draft" | "required_field" = "invalid_draft"): never {
+  // Unknown keys and values may contain personal content; only known field labels leave this boundary.
+  const details = { field: editableFields.has(field) ? field : undefined, rule };
+  trace("draft.validation", { ...details, reason, outcome: "failed" });
+  throw new FlowError(reason, "Campo della bozza non valido.", details);
+}
+
 export function validateDraft(value: unknown): NecrologioData {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new FlowError("invalid_draft", "Dati non validi.");
-  const data = value as Record<string, unknown>;
-  for (const [key, item] of Object.entries(data)) {
-    if (!editableFields.has(key) || (key === "foto_colonne"
+  const data: Record<string, unknown> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (!editableFields.has(key)) invalidField(key, "unknown_field");
+    const item = visualValue(key, raw);
+    if (key === "foto_colonne" && item === undefined) continue;
+    if (key === "foto_colonne"
       ? item !== 1 && item !== 2
-      : typeof item !== "string" || item.length > 12000)) throw new FlowError("invalid_draft", `Campo non valido: ${key}`);
+      : typeof item !== "string" || item.length > 12000) invalidField(key, key === "foto_colonne" ? "columns" : "string");
+    data[key] = item;
   }
-  if (!types.includes(data.tipologia as string)) throw new FlowError("invalid_draft", "Tipologia non valida.");
+  if (!types.includes(data.tipologia as string)) invalidField("tipologia", "enum");
   const required = ["cognome_defunto", "nome_defunto", "nome_visualizzato", "localita"];
   if (["partecipazione", "annuncio_famiglia"].includes(data.tipologia as string)) required.push("testo_apertura");
   if (data.tipologia === "annuncio_famiglia") required.push("comune_nascita", "comune_morte", "data_morte");
   if (data.tipologia === "anniversario") required.push("data_morte", "data_anniversario", "titolo_necrologio");
   if (data.tipologia === "ringraziamento-trigesimo") required.push("titolo_necrologio");
-  if (required.some(key => typeof data[key] !== "string" || !(data[key] as string).trim())) {
-    throw new FlowError("required_field", "Manca un campo obbligatorio.");
-  }
+  for (const key of required) if (typeof data[key] !== "string" || !(data[key] as string).trim()) invalidField(key, "required", "required_field");
   for (const key of ["nome_defunto", "cognome_defunto", "nome_visualizzato"]) {
-    if ((data[key] as string).length > 200 || /[\r\n]/.test(data[key] as string)) throw new FlowError("invalid_draft", "Nome non valido.");
+    if ((data[key] as string).length > 200 || /[\r\n]/.test(data[key] as string)) invalidField(key, "name");
   }
-  if (data.simbolo && !["croce_cristiana", "croce_david"].includes(data.simbolo as string)) throw new FlowError("invalid_draft", "Simbolo non valido.");
-  if (data.foto_tipo && !["colore", "bn"].includes(data.foto_tipo as string)) throw new FlowError("invalid_draft", "Foto non valida.");
+  if (data.simbolo && !["croce_cristiana", "croce_david"].includes(data.simbolo as string)) invalidField("simbolo", "enum");
+  if (data.foto_tipo && !["colore", "bn"].includes(data.foto_tipo as string)) invalidField("foto_tipo", "enum");
   for (const key of ["comune_nascita", "comune_morte"]) {
-    if (data[key] && !/^\d{6}$/.test(data[key] as string)) throw new FlowError("invalid_draft", "Codice comune non valido.");
+    if (data[key] && !/^\d{6}$/.test(data[key] as string)) invalidField(key, "municipality");
   }
   for (const key of ["data_morte", "data_anniversario"]) {
     if (!data[key]) continue;
     const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(data[key] as string);
-    if (!match) throw new FlowError("invalid_draft", "Data non valida: usare gg/mm/aaaa.");
+    if (!match) invalidField(key, "date");
     const [, day, month, year] = match.map(Number);
     const date = new Date(Date.UTC(year, month - 1, day));
-    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) throw new FlowError("invalid_draft", "Data non valida.");
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) invalidField(key, "date");
   }
   return { ...data } as unknown as NecrologioData;
 }
@@ -67,7 +92,7 @@ export function validateDraft(value: unknown): NecrologioData {
 export type DraftEdit =
   | { op: "remove_surname" }
   | { op: "replace"; field: string; before: string; after: string }
-  | { op: "set"; field: string; before: string | number; value: string | number }
+  | { op: "set"; field: string; before: string | number | null; value: string | number | null }
   | { op: "delete"; field: string; text: string; before_context?: string; after_context?: string }
   | { op: "move"; from: string; to: string; text: string; position?: "start" | "end" };
 
@@ -133,10 +158,16 @@ export function applyEdits(current: NecrologioData, operations: unknown, _reques
     } else if (op.op === "set" || op.op === "replace") {
       const field = readField(op.field);
       const before = data[field] ?? "";
-      const value = op.op === "set" ? op.value : op.after;
+      const value = visualValue(field, op.op === "set" ? op.value : op.after);
+      if (op.op === "set" && field === "foto_colonne" && value === undefined) {
+        if (before !== (visualValue(field, op.before) ?? "")) throw new FlowError("stale_draft", "La bozza è cambiata: modifica non applicata.", { field });
+        delete data[field];
+        continue;
+      }
       if (typeof value !== "string" && typeof value !== "number") throw new FlowError("invalid_operation", "Valore non valido.");
       if (op.op === "set") {
-        if (before !== op.before) throw new FlowError("stale_draft", "La bozza è cambiata: modifica non applicata.");
+        const expected = ["simbolo", "foto_tipo", "foto_colonne"].includes(field) ? (visualValue(field, op.before) ?? "") : op.before;
+        if (before !== expected) throw new FlowError("stale_draft", "La bozza è cambiata: modifica non applicata.", { field });
         data[field] = value;
       } else {
         if (typeof before !== "string" || typeof op.before !== "string" || !op.before) throw new FlowError("invalid_operation", "Sostituzione non valida.");

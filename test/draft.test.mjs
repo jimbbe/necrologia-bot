@@ -29,9 +29,49 @@ test('moving a paragraph below the name puts it before an existing farewell', ()
 test('runtime validation rejects wrong enums, types, dates and missing participation content', () => {
   for (const change of [
     { tipologia: 'unknown' }, { cognome_defunto: 3 }, { nome_visualizzato: '' }, { testo_apertura: '' },
-    { localita: '' }, { data_morte: '31/02/2026' }, { simbolo: 'unknown' }, { foto_colonne: '1' }, { extra: 'hidden' },
+    { localita: '' }, { data_morte: '31/02/2026' }, { simbolo: 'unknown' }, { foto_colonne: '3' }, { extra: 'hidden' },
   ]) assert.throws(() => api.validateDraft({ ...sample(), ...change }));
   assert.doesNotThrow(() => api.validateDraft({ ...sample(), data_morte: '29/02/2024' }));
+});
+
+test('visual aliases and optional clearing are canonicalized without altering announcement text', () => {
+  const result = api.validateDraft({ ...sample(), foto_tipo: ' A COLORI ', foto_colonne: '2', simbolo: null });
+  assert.equal(result.foto_tipo, 'colore');
+  assert.equal(result.foto_colonne, 2);
+  assert.equal(result.simbolo, '');
+  assert.equal(result.testo_chiusura, sample().testo_chiusura);
+  for (const symbol of ['nessuno', null, '']) {
+    const current = { ...sample(), simbolo: 'croce_cristiana' };
+    const changed = api.applyEdits(current, [
+      { op: 'set', field: 'simbolo', before: 'croce_cristiana', value: symbol },
+      { op: 'set', field: 'foto_tipo', before: null, value: 'colori' },
+      { op: 'set', field: 'foto_colonne', before: null, value: '1' },
+    ], 'Togli la croce e usa la foto a colori su una colonna');
+    assert.equal(changed.simbolo, '');
+    assert.equal(changed.foto_tipo, 'colore');
+    assert.equal(changed.foto_colonne, 1);
+    assert.equal(current.simbolo, 'croce_cristiana');
+  }
+  const cleared = api.applyEdits({ ...result }, [
+    { op: 'set', field: 'foto_tipo', before: 'colore', value: null },
+    { op: 'set', field: 'foto_colonne', before: 2, value: null },
+  ], 'Togli la foto');
+  assert.equal(cleared.foto_tipo, '');
+  assert.equal(Object.hasOwn(cleared, 'foto_colonne'), false);
+});
+
+test('invalid visual values name their field and rule; no partial change or stale precondition bypass', () => {
+  for (const [field, value, rule] of [['foto_tipo', 'PRIVATE', 'enum'], ['foto_colonne', 3, 'columns'], ['simbolo', 'PRIVATE', 'enum']]) {
+    const current = sample();
+    assert.throws(() => api.applyEdits(current, [
+      { op: 'set', field: 'testo_apertura', before: current.testo_apertura, value: 'Nuovo testo richiesto' },
+      { op: 'set', field, before: '', value },
+    ], 'Una modifica'), error => error.reason === 'invalid_draft' && error.field === field && error.rule === rule);
+    assert.deepEqual(current, sample());
+  }
+  assert.throws(() => api.applyEdits({ ...sample(), foto_tipo: 'bn' }, [
+    { op: 'set', field: 'foto_tipo', before: null, value: 'colori' },
+  ], 'A colori'), error => error.reason === 'stale_draft');
 });
 
 for (const request of ['Togli nulvi sotto lieve', "Dopo la parola lieve. C'è scritto Nulvi, eliminalo", 'Togli il doppio Nulvi']) {

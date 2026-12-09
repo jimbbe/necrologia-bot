@@ -6,21 +6,22 @@ const sessions = new WeakMap<object, string>();
 const context = new AsyncLocalStorage<{ traceId: string; sessionId?: string; outcome: string }>();
 const stages = ["turn.received", "turn.started", "turn.route", "turn.end", "turn.error", "turn.stale",
   "session.start", "session.end", "ai.request", "ai.http", "ai.response", "ai.validation", "ai.error",
-  "draft.repaired", "draft.validated", "edit.operation", "edit.result", "preview.start", "preview.text",
+  "draft.repaired", "draft.validated", "draft.validation", "photo.received", "edit.operation", "edit.result", "preview.start", "preview.text",
   "preview.form", "preview.image", "preview.ready", "preview.error", "confirmation", "publication",
   "delivery", "cancellation"] as const;
 type Stage = typeof stages[number];
 interface Metrics {
   revision?: number; previewRevision?: number; nextRevision?: number; queueMs?: number; durationMs?: number;
-  inputChars?: number; sourceCount?: number; sourceChars?: number; hasImage?: boolean; hasDraft?: boolean; mode?: string;
+  inputChars?: number; sourceCount?: number; sourceChars?: number; hasImage?: boolean; hasPhoto?: boolean; hasDraft?: boolean; mode?: string;
   previewOnly?: boolean; dryRun?: boolean; attempt?: number; inputTokens?: number; outputTokens?: number;
   totalTokens?: number; cachedTokens?: number; reasoningTokens?: number; operationCount?: number;
   operationIndex?: number; matchCount?: number; removedChars?: number; addedChars?: number;
   changedFields?: number; statusCode?: number; model?: string;
   action?: string; operation?: string; field?: string; outcome?: string; reason?: string; route?: string;
-  phase?: string; state?: string;
+  phase?: string; state?: string; rule?: string;
 }
 const labels: Record<string, ReadonlySet<string>> = {
+  rule: new Set(["unknown_field", "columns", "string", "enum", "required", "name", "municipality", "date"]),
   mode: new Set(["create", "edit"]),
   action: new Set(["ask", "show", "draft", "edit"]),
   operation: new Set(["delete", "replace", "set", "move", "remove_surname"]),
@@ -41,7 +42,7 @@ const labels: Record<string, ReadonlySet<string>> = {
 const numeric = new Set(["revision", "previewRevision", "nextRevision", "queueMs", "durationMs", "inputChars",
   "sourceCount", "sourceChars", "attempt", "inputTokens", "outputTokens", "totalTokens", "cachedTokens",
   "reasoningTokens", "operationCount", "operationIndex", "matchCount", "removedChars", "addedChars", "changedFields", "statusCode"]);
-const boolean = new Set(["hasImage", "hasDraft", "previewOnly", "dryRun"]);
+const boolean = new Set(["hasImage", "hasPhoto", "hasDraft", "previewOnly", "dryRun"]);
 
 export function bindTraceSession(session: object): void {
   const current = context.getStore();

@@ -23,7 +23,7 @@ const client = new OpenAI({ apiKey: config.XAI_API_KEY, baseURL: "https://api.x.
 const history = new Map<string, ChatCompletionMessageParam[]>();
 export type AiResponse = { action: "ask"; text: string } | { action: "draft"; data: NecrologioData }
   | { action: "edit"; operations: DraftEdit[] } | { action: "show" };
-export interface ChatContext { sources: readonly string[]; draft: NecrologioData | null; signal: AbortSignal }
+export interface ChatContext { sources: readonly string[]; draft: NecrologioData | null; hasPhoto?: boolean; signal: AbortSignal }
 
 export function clearChatHistory(jid: string): void { history.delete(jid); }
 
@@ -46,14 +46,14 @@ export async function chat(jid: string, message: string, context: ChatContext): 
     .slice(-Math.max(2, config.MAX_HISTORY));
   const messages: ChatCompletionMessageParam[] = [
     { role: "system", content: getSystemPrompt() },
-    { role: "user", content: JSON.stringify({ mode, receivedMessages: context.sources, currentDraft: context.draft }) },
+    { role: "user", content: JSON.stringify({ mode, receivedMessages: context.sources, currentDraft: context.draft, hasPhoto: !!context.hasPhoto }) },
     ...turns,
   ];
   // A single bounded repair for malformed/incomplete output. Both responses use the same validator.
   for (let attempt = 0; attempt < 2; attempt++) {
     context.signal.throwIfAborted();
     const started = Date.now();
-    trace("ai.request", { mode, hasDraft: !!context.draft, attempt: attempt + 1, model: config.AI_MODEL, sourceCount: context.sources.length,
+    trace("ai.request", { mode, hasDraft: !!context.draft, hasPhoto: !!context.hasPhoto, attempt: attempt + 1, model: config.AI_MODEL, sourceCount: context.sources.length,
       sourceChars: context.sources.reduce((count, source) => count + source.length, 0) });
     let response;
     try {
@@ -87,10 +87,11 @@ export async function chat(jid: string, message: string, context: ChatContext): 
       return result;
     } catch (error) {
       const reason = error instanceof FlowError ? error.reason : "invalid_response";
-      trace("ai.validation", { mode, hasDraft: !!context.draft, attempt: attempt + 1, outcome: "failed", reason, durationMs: Date.now() - validationStarted });
+      const details = error instanceof FlowError ? { field: error.field, rule: error.rule } : {};
+      trace("ai.validation", { mode, hasDraft: !!context.draft, ...details, attempt: attempt + 1, outcome: "failed", reason, durationMs: Date.now() - validationStarted });
       if (attempt) throw new FlowError(reason, "Non ho potuto interpretare la modifica. La bozza precedente è conservata.");
       messages.push({ role: "assistant", content: reply }, { role: "user", content:
-        `Formato o operazione non validi (${reason}). Modalità ${mode}. ${context.draft
+        `Formato o operazione non validi (${reason}). Dettagli: ${JSON.stringify(details)}. Modalità ${mode}. Correggi il formato del campo indicato usando i valori del contratto; non chiedere di nuovo dati o preferenze già forniti. ${context.draft
           ? "La bozza corrente è nei dati: correggi solo l'operazione richiesta, oppure rispondi naturalmente per chiarire."
           : "Non esiste ancora una bozza: prepara l'annuncio dai dati della conversazione; se manca un dato chiedi quello, non chiedere quale modifica fare."} Non cambiare dati non richiesti. Rispondi con il contratto JSON.` });
     }

@@ -253,8 +253,10 @@ async function handleMessageInternal(jid: string, text: string, imageBuffer?: Bu
       updateDraft(jid, session.data);
       await releaseBrowser(session);
     }
+    trace("photo.received", { hasPhoto: true, revision: session.revision, outcome: "ok" });
     if (text === "[foto]") {
-      await sendMessage(jid, "Foto ricevuta. Per aggiungerla alla bozza scrivi «usa foto colore» oppure «usa foto bn».");
+      if (session.data?.foto_tipo) await presentDraft(jid, session);
+      else await sendMessage(jid, "Foto ricevuta. La vuoi a colori o in bianco e nero? Su una o due colonne?");
       return;
     }
   }
@@ -270,7 +272,7 @@ async function handleMessageInternal(jid: string, text: string, imageBuffer?: Bu
     }
     trace("turn.route", { route: "ai", revision, sourceCount: session.originalMessages.length });
     const response = await chat(jid, retry ? "Prepara di nuovo la bozza usando l'originale conservato, senza modificarlo." : text,
-      { sources: session.originalMessages, draft: session.data, signal: session.controller.signal });
+      { sources: session.originalMessages, draft: session.data, hasPhoto: !!getPhoto(jid), signal: session.controller.signal });
     if (!active(jid, session, revision)) { trace("turn.stale", { reason: "aborted", outcome: "ignored", revision }); return; }
     trace("turn.route", { action: response.action });
     if (response.action === "ask") { trace("edit.result", { outcome: "clarification", revision }); await sendMessage(jid, response.text); return; }

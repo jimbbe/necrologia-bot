@@ -30,6 +30,69 @@ async function harness(replies) {
 const draft = data => ({ action: 'draft', data });
 const remove = () => ({ action: 'edit', operations: [{ op: 'delete', field: 'testo_chiusura', text: 'nulvi', before_context: 'lieve.' }] });
 
+test('photo reception, conversational preferences, replacement and removal use the real adapter without publication', async () => {
+  const initial = { ...sample(), simbolo: 'croce_cristiana' };
+  const h = await harness([draft(initial), { action: 'edit', operations: [
+    { op: 'set', field: 'foto_tipo', before: null, value: 'colori' },
+    { op: 'set', field: 'foto_colonne', before: '', value: '1' },
+  ] }, { action: 'edit', operations: [
+    { op: 'set', field: 'foto_tipo', before: 'colore', value: 'bianco e nero' },
+    { op: 'set', field: 'foto_colonne', before: '1', value: 2 },
+  ] }, { action: 'edit', operations: [{ op: 'set', field: 'foto_tipo', before: 'bn', value: '' }] }]);
+  await h.api.handleMessage('test', '#necro ' + original());
+  const photo = Buffer.from('offline-photo');
+  await h.api.handleMessage('test', '[foto]', photo);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.session.getPhoto('test'), photo);
+  assert.equal(h.session.getSession('test').previewRevision, null);
+  await h.api.handleMessage('test', 'A colori, su una colonna');
+  const context = JSON.parse(h.calls[1][0].messages[1].content);
+  assert.equal(context.hasPhoto, true);
+  assert.equal(h.session.getSession('test').data.foto_tipo, 'colore');
+  assert.equal(h.session.getSession('test').data.foto_colonne, 1);
+  assert.ok(h.sent.at(-1).includes('[FOTO 1 col. colori]'));
+  assert.equal(h.session.getSession('test').data.simbolo, 'croce_cristiana');
+  const replacement = Buffer.from('offline-replacement');
+  await h.api.handleMessage('test', '[foto]', replacement);
+  assert.equal(h.session.getPhoto('test'), replacement);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.session.getSession('test').previewRevision, h.session.getSession('test').revision);
+  await h.api.handleMessage('test', 'Meglio in bianco e nero su due colonne');
+  assert.ok(h.sent.at(-1).includes('[FOTO 2 col. B/N]'));
+  await h.api.handleMessage('test', 'Togli la foto');
+  assert.ok(!h.sent.at(-1).includes('[FOTO'));
+  const data = h.session.getSession('test').data;
+  assert.equal(data.testo_apertura, initial.testo_apertura);
+  assert.equal(data.testo_chiusura, initial.testo_chiusura);
+  assert.equal(data.nome_visualizzato, initial.nome_visualizzato);
+  assert.equal(h.logs.filter(e => e.stage === 'photo.received').length, 2);
+  assert.ok(h.logs.some(e => e.stage === 'ai.request' && e.hasPhoto));
+  assert.ok(!h.logs.some(e => e.stage === 'ai.validation' && e.outcome === 'failed'));
+  await h.api.handleMessage('test', '#conferma');
+  assert.ok(h.logs.some(e => e.stage === 'publication' && e.reason === 'test_mode'));
+});
+
+test('photo caption carries attachment state and malformed metadata is repaired with a specific field reason', async () => {
+  const h = await harness([draft(sample()), { action: 'edit', operations: [
+    { op: 'set', field: 'foto_tipo', before: '', value: 'PRIVATE_INVALID_VALUE' },
+  ] }, { action: 'edit', operations: [
+    { op: 'set', field: 'foto_tipo', before: '', value: 'colore' },
+    { op: 'set', field: 'foto_colonne', before: '', value: 2 },
+  ] }]);
+  await h.api.handleMessage('test', '#necro ' + original());
+  await h.api.handleMessage('test', 'Questa foto a colori su due colonne', Buffer.from('offline-photo'));
+  assert.equal(JSON.parse(h.calls[1][0].messages[1].content).hasPhoto, true);
+  const repair = h.calls[2][0].messages.at(-1).content;
+  assert.ok(repair.includes('foto_tipo'));
+  assert.ok(repair.includes('enum'));
+  assert.ok(!repair.includes('PRIVATE_INVALID_VALUE'));
+  assert.equal(h.session.getSession('test').data.foto_tipo, 'colore');
+  assert.equal(h.session.getSession('test').data.foto_colonne, 2);
+  assert.ok(h.logs.some(e => e.stage === 'draft.validation' && e.field === 'foto_tipo' && e.rule === 'enum'));
+  assert.ok(h.logs.some(e => e.stage === 'ai.validation' && e.outcome === 'failed' && e.field === 'foto_tipo'));
+  assert.ok(!JSON.stringify(h.logs).includes('PRIVATE'));
+});
+
 test('adapter traces the complete conversational draft/preview/confirmation without content', async () => {
   const data = sample();
   const h = await harness([draft(data)]);

@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 const stages = new Set(['turn.received', 'turn.started', 'turn.route', 'turn.end', 'turn.error', 'turn.stale',
   'session.start', 'session.end', 'ai.request', 'ai.http', 'ai.response', 'ai.validation', 'ai.error',
-  'draft.repaired', 'draft.validated', 'edit.operation', 'edit.result', 'preview.start', 'preview.text',
+  'draft.repaired', 'draft.validated', 'draft.validation', 'photo.received', 'edit.operation', 'edit.result', 'preview.start', 'preview.text',
   'preview.form', 'preview.image', 'preview.ready', 'preview.error', 'confirmation', 'publication', 'delivery', 'cancellation']);
 const reasons = new Set(['invalid_draft', 'required_field', 'source_missing', 'source_invented', 'source_overlap',
   'invalid_response', 'invalid_operation', 'edit_not_authorized', 'target_missing', 'ambiguous', 'stale_draft',
@@ -15,6 +15,7 @@ const numeric = ['revision', 'previewRevision', 'nextRevision', 'queueMs', 'dura
   'sourceChars', 'attempt', 'inputTokens', 'outputTokens', 'totalTokens', 'cachedTokens', 'reasoningTokens',
   'operationCount', 'operationIndex', 'matchCount', 'removedChars', 'addedChars', 'changedFields', 'statusCode'];
 const labels = {
+  rule: new Set(['unknown_field', 'columns', 'string', 'enum', 'required', 'name', 'municipality', 'date']),
   mode: new Set(['create', 'edit']),
   outcome: new Set(['ok', 'failed', 'blocked', 'ignored', 'applied', 'unchanged', 'clarification', 'cancelled', 'uncertain']),
   action: new Set(['ask', 'show', 'draft', 'edit']), operation: new Set(['delete', 'replace', 'set', 'move', 'remove_surname']),
@@ -36,7 +37,7 @@ export function parseFlowLine(line) {
   if (typeof raw.at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(raw.at)) safe.at = raw.at;
   for (const key of numeric) if (typeof raw[key] === 'number' && Number.isFinite(raw[key]) && raw[key] >= 0) safe[key] = raw[key];
   for (const [key, allowed] of Object.entries(labels)) if (allowed.has(raw[key])) safe[key] = raw[key];
-  for (const key of ['previewOnly', 'dryRun', 'hasImage', 'hasDraft']) if (typeof raw[key] === 'boolean') safe[key] = raw[key];
+  for (const key of ['previewOnly', 'dryRun', 'hasImage', 'hasPhoto', 'hasDraft']) if (typeof raw[key] === 'boolean') safe[key] = raw[key];
   if (reasons.has(raw.reason)) safe.reason = raw.reason;
   if (typeof raw.model === 'string' && /^grok-[a-zA-Z0-9._-]{1,100}$/.test(raw.model)) safe.model = raw.model;
   return safe;

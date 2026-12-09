@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 script = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("deploy-text-preview.sh")
+production = "--production" in sys.argv[2:]
+target_flag = "false" if production else "true"
 source = script.read_text(encoding="utf-8")
 blocks = re.findall(r"<<'PY'\n(.*?)\nPY", source, re.S)
 assert len(blocks) in (5, 6)
@@ -45,7 +47,7 @@ def run_preflight(change=None):
     runtime = copy.deepcopy(live)
     preview = copy.deepcopy(before)
     preview["services"]["app"]["image"] = candidate
-    preview["services"]["app"]["environment"].update(PREVIEW_ONLY="true", DRY_RUN="true")
+    preview["services"]["app"]["environment"].update(PREVIEW_ONLY=target_flag, DRY_RUN=target_flag)
     others = []
     if change:
         change(before, runtime, preview, others)
@@ -69,7 +71,7 @@ def run_preflight(change=None):
 run_preflight()
 rejected = [
     lambda b, l, p, o: b["services"].update(other={}),
-    lambda b, l, p, o: p["services"]["app"]["environment"].update(DRY_RUN="false"),
+    lambda b, l, p, o: p["services"]["app"]["environment"].update(DRY_RUN="true" if production else "false"),
     lambda b, l, p, o: l["Config"]["Labels"].update({"com.docker.compose.config-hash": "changed"}),
     lambda b, l, p, o: l["Config"].update(Env=["ADMIN_PASSWORD=different", "PREVIEW_ONLY=true", "DRY_RUN=true"]),
     lambda b, l, p, o: l["NetworkSettings"].update(Networks={"other-network": {}}),
@@ -136,3 +138,26 @@ if "Connection stages observed:" in blocks[-1]:
         assert '"closed": 1' in text and '"500": 1' in text and '"400": 1' in text
     print("Deployment summary: connection/recovery codes retained; raw log fields omitted.")
 print(f"Deployment guards: {len(blocks)} Python blocks parsed; valid fixture accepted; 8 unsafe fixtures rejected. No external calls.")
+
+if production:
+    # Exercise the actual runtime and rollback guards with both flag combinations.
+    def check_runtime(block, flag):
+        runtime = {"Image": "candidate-image", "RestartCount": 0,
+                   "Config": {"Image": candidate, "Env": [f"PREVIEW_ONLY={flag}", f"DRY_RUN={flag}"]},
+                   "State": {"Running": True, "OOMKilled": False}}
+        with tempfile.TemporaryDirectory(prefix="necro-production-") as directory:
+            fixture = Path(directory) / "runtime.json"
+            fixture.write_text(json.dumps([runtime]), encoding="utf-8")
+            args = ["guard", str(fixture), candidate, "candidate-image"] if block == 3 else ["guard", str(fixture), "candidate-image"]
+            with patch.object(sys, "argv", args), redirect_stdout(StringIO()):
+                exec(compile(blocks[block], "production-runtime", "exec"), {})
+    # Order: preflight files, Compose, rollback runtime, production runtime, stability, summary.
+    for block, valid in [(2, "true"), (3, "false")]:
+        check_runtime(block, valid)
+        try:
+            check_runtime(block, "false" if valid == "true" else "true")
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Wrong production/rollback flags accepted")
+    print("Production runtime requires false/false; rollback requires true/true. Opposite modes rejected.")

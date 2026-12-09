@@ -18,7 +18,7 @@ El adaptador no informaba si ya había foto, regresión de la reparación de fid
 
 96 pruebas y build aprobados con Node 24.14.1 y con Node 20.20.2 en ambos CI del commit a4b44f735233046f238fd8995742c6f31c639b30. Incluyen flujo handler/adaptador real con IA y WhatsApp simulados: recibir imagen sin pie, elegir color/columnas, reemplazar, cambiar a B/N, quitar foto, conservar texto/símbolo, reparar un valor inválido, mantener precondiciones y filtrar métricas. CI push: https://github.com/jimbbe/necrologia-bot/actions/runs/48320895985 ; CI PR: https://github.com/jimbbe/necrologia-bot/actions/runs/48320907680 . Ambos exitosos; publicación de imagen incluida en el push.
 
-Las pruebas simuladas verifican el procesamiento, no la comprensión del modelo real ni la selección del formulario web. El ensayo real sigue pendiente. El modelo permanece sin cambios. PREVIEW_ONLY y DRY_RUN no se modifican; en PREVIEW_ONLY la foto se representa por una indicación textual y no se abre la página.
+Los registros posteriores compartidos por el usuario confirman la 3.0.7 instalada y un ensayo real de conversación con siete ediciones aplicadas, ocho vistas previas textuales y una foto recibida, sin `invalid_draft`, desconexiones ni reinicios. Hubo un `invalid_response` reparado al inicio y demora por mensajes en cola. No contienen valores finales o texto para certificar equivalencia semántica; el formulario y la publicación reales aún deben comprobarse. El usuario dejó pendientes la agrupación de mensajes y métricas adicionales para iniciar pruebas productivas. Procedimiento separado: docs/PRODUCTION-2026-12-09.md. En PREVIEW_ONLY la foto se representa por una indicación textual y no se abre la página.
 
 ## Publicación, despliegue y recuperación
 
